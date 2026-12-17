@@ -1,6 +1,8 @@
 //! The worker's handle: the editor's side of the queue, and the model
 //! and lens fetches it starts.
 
+use std::collections::HashMap;
+
 use super::*;
 
 impl Worker {
@@ -41,17 +43,27 @@ impl Worker {
         let edited = Arc::new(crate::edited_pictures::Edited::new(thumbs.clone()));
         let previews =
             Arc::new(crate::previews::Previews::new(thumbs.clone()).with_edited(edited.clone()));
+        let index_keys: IndexKeys = Arc::new(std::sync::RwLock::new(HashMap::new()));
+        let network_roots: NetworkRoots = Arc::new(std::sync::RwLock::new(Vec::new()));
         // The background side: the thumbnails' pool, which makes the
         // previews and the edit's pictures behind the thumbnails, and
         // the reduced develops it runs.
         let background = background.then(|| {
             let make: crate::thumbpool::Make = {
-                let (thumbs, previews, edited) = (thumbs.clone(), previews.clone(), edited.clone());
+                let (thumbs, previews, edited, index_keys, network_roots) = (
+                    thumbs.clone(),
+                    previews.clone(),
+                    edited.clone(),
+                    index_keys.clone(),
+                    network_roots.clone(),
+                );
                 Arc::new(move |frame, size| {
-                    cached_thumbnail_noting(
+                    cached_thumbnail_indexed(
                         &thumbs,
                         Some(&previews),
                         Some(&edited),
+                        Some(&index_keys),
+                        Some(&network_roots),
                         frame,
                         size,
                         thumbnail,
@@ -59,9 +71,24 @@ impl Worker {
                 })
             };
             let lookup: crate::thumbpool::Lookup = {
-                let (thumbs, previews, edited) = (thumbs.clone(), previews.clone(), edited.clone());
+                let (thumbs, previews, edited, index_keys, network_roots) = (
+                    thumbs.clone(),
+                    previews.clone(),
+                    edited.clone(),
+                    index_keys.clone(),
+                    network_roots.clone(),
+                );
                 Arc::new(move |frame, size| {
-                    thumb_lookup(&thumbs, frame, size, Some(&previews), Some(&edited)).2
+                    thumb_lookup_indexed(
+                        &thumbs,
+                        frame,
+                        size,
+                        Some(&previews),
+                        Some(&edited),
+                        Some(&index_keys),
+                        Some(&network_roots),
+                    )
+                    .2
                 })
             };
             let hooks = crate::thumbpool::PreviewHooks {
@@ -172,6 +199,8 @@ impl Worker {
             background,
             previews,
             edited,
+            index_keys,
+            network_roots,
         }
     }
 
@@ -247,10 +276,22 @@ impl Worker {
     }
 
     /// The roots on a network mount: a frame under one has the reduced
-    /// develop of its pictures alone.
+    /// develop of its pictures alone, and warm thumbnail lookups skip
+    /// network `stat`/`hash_file` when an indexed `(hash, stamp)` is known.
     pub fn set_network_roots(&self, roots: Vec<PathBuf>) {
+        if let Ok(mut guard) = self.network_roots.write() {
+            *guard = roots.clone();
+        }
         if let Some(b) = &self.background {
             b.reducer.set_network(roots);
+        }
+    }
+
+    /// Update the worker's indexed `(hash, stamp)` map for warm thumbnail
+    /// cache lookups.
+    pub fn set_index_keys(&self, keys: HashMap<PathBuf, (String, u64)>) {
+        if let Ok(mut guard) = self.index_keys.write() {
+            *guard = keys;
         }
     }
 
@@ -559,21 +600,20 @@ impl Worker {
                         crate::edited_pictures::Picture::Camera
                     };
                     edit.or_else(|| {
-                        thumbs
-                            .lock()
-                            .expect("thumbnail cache")
-                            .as_mut()
-                            .and_then(|c| {
-                                let at = |recipe| Tag { recipe, stamp };
-                                c.get(&hash, size, at(super::thumbs::thumb_recipe(&frame.path)))
-                                    .or_else(|| {
-                                        let earlier = super::thumbs::earlier_recipe(&frame.path)?;
-                                        c.get(&hash, size, at(earlier))
-                                    })
-                            })
-                            .map(|t| {
-                                super::thumbs::cut_to_camera(t, &frame.path, Some(&edited), false)
-                            })
+                        let at = |recipe| Tag { recipe, stamp };
+                        let cache_hit = super::thumbs::cache_get_unlocked(
+                            &thumbs,
+                            &hash,
+                            size,
+                            at(super::thumbs::thumb_recipe(&frame.path)),
+                        )
+                        .or_else(|| {
+                            let earlier = super::thumbs::earlier_recipe(&frame.path)?;
+                            super::thumbs::cache_get_unlocked(&thumbs, &hash, size, at(earlier))
+                        });
+                        cache_hit.map(|t| {
+                            super::thumbs::cut_to_camera(t, &frame.path, Some(&edited), false)
+                        })
                     })
                     .map(|thumb| (thumb, picture))
                 }))

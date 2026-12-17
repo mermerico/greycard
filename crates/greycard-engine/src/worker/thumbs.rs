@@ -1,5 +1,7 @@
 //! Thumbnails: the cache on disk, and making one when it misses.
 
+use std::collections::HashMap;
+
 use super::*;
 
 /// How [`thumbnail`] makes a picture, as the cache's entries record
@@ -133,6 +135,55 @@ pub fn thumb_key(path: &std::path::Path) -> Option<(String, u64)> {
     Some((hash, thumb_tag(path, stat).stamp))
 }
 
+/// Indexed `(hash, stamp)` keys pushed from the window's library state
+/// so warm thumbnail cache lookups can avoid `stat()` / `hash_file()` over
+/// network mounts.
+pub(crate) type IndexKeys = Arc<std::sync::RwLock<HashMap<PathBuf, (String, u64)>>>;
+
+/// Root paths currently known to live on network mounts.
+pub(crate) type NetworkRoots = Arc<std::sync::RwLock<Vec<PathBuf>>>;
+
+/// Read and decode a thumbnail entry outside the `ThumbCache` mutex.
+///
+/// The cache lock is held only to compute the entry path (if the cache is
+/// enabled) and—on a corrupted entry—to remove and account for it.
+pub(crate) fn cache_get_unlocked(
+    cache: &ThumbCache,
+    hash: &str,
+    size: u32,
+    tag: Tag,
+) -> Option<Thumb> {
+    let path = {
+        let guard = cache.lock().expect("thumbnail cache");
+        let c = guard.as_ref().filter(|c| c.cap() > 0)?;
+        c.entry_path(hash, size, tag)
+    };
+    let bytes = std::fs::read(&path).ok()?;
+    let thumb = greycard_library::thumbs::decode(&bytes, tag);
+    if thumb.is_some() {
+        greycard_library::thumbs::Thumbs::touch_entry(&path);
+    } else if let Some(c) = cache.lock().expect("thumbnail cache").as_mut() {
+        c.settle(hash, size, tag, false, bytes.len() as u64);
+    }
+    thumb
+}
+
+/// Encode a thumbnail JPEG outside the `ThumbCache` mutex and hold the lock
+/// only for writing, renaming, and accounting.
+pub(crate) fn cache_put_unlocked(
+    cache: &ThumbCache,
+    hash: &str,
+    size: u32,
+    tag: Tag,
+    thumb: &Thumb,
+) -> std::io::Result<()> {
+    let bytes = greycard_library::thumbs::encode(thumb, tag, greycard_library::thumbs::QUALITY)?;
+    if let Some(c) = cache.lock().expect("thumbnail cache").as_mut() {
+        c.put_bytes(hash, size, tag, &bytes)?;
+    }
+    Ok(())
+}
+
 /// The file's stat and cache key, when the cache is on and the file
 /// hashes, and the entry kept under that key if any. What a lookup
 /// finds is noted with `previews`, which owes the file a local preview
@@ -146,12 +197,14 @@ pub fn thumb_key(path: &std::path::Path) -> Option<(String, u64)> {
 /// picture made from the edit, when one is kept, is the frame's
 /// thumbnail at every size.
 #[allow(clippy::type_complexity)]
-pub(super) fn thumb_lookup(
+pub(super) fn thumb_lookup_indexed(
     cache: &ThumbCache,
     frame: &Frame,
     size: u32,
     previews: Option<&crate::previews::Previews>,
     edited: Option<&crate::edited_pictures::Edited>,
+    index_keys: Option<&IndexKeys>,
+    network_roots: Option<&NetworkRoots>,
 ) -> (Option<(u64, u64)>, Option<(String, Tag)>, Option<Thumb>) {
     let path = frame.path.as_path();
     let on = cache
@@ -159,7 +212,51 @@ pub(super) fn thumb_lookup(
         .expect("thumbnail cache")
         .as_ref()
         .is_some_and(|c| c.cap() > 0);
+    let indexed = if on {
+        index_keys.and_then(|k| k.read().ok().and_then(|m| m.get(path).cloned()))
+    } else {
+        None
+    };
+    let is_network = on
+        && network_roots.is_some_and(|r| {
+            r.read()
+                .ok()
+                .is_some_and(|roots| roots.iter().any(|root| path.starts_with(root)))
+        });
+    let try_hit = |hash: &str, tag: Tag| {
+        let from_edit = edited.and_then(|ed| ed.lookup(hash, size, ed.shows(frame)));
+        from_edit.or_else(|| {
+            cache_get_unlocked(cache, hash, size, tag)
+                .map(|t| cut_to_camera(t, path, edited, false))
+        })
+    };
+    if is_network && let Some((hash, stamp)) = indexed.as_ref() {
+        let tag = Tag {
+            recipe: thumb_recipe(path),
+            stamp: *stamp,
+        };
+        if let Some(hit) = try_hit(hash, tag) {
+            if let Some(previews) = previews {
+                previews.note_indexed(path, *stamp, hash);
+            }
+            return (None, Some((hash.to_string(), tag)), Some(hit));
+        }
+    }
     let before = if on { file_stat(path) } else { None };
+    if let (Some(stat), Some((hash, stamp))) = (before, indexed.as_ref())
+        && stat.1 == *stamp
+    {
+        let tag = Tag {
+            recipe: thumb_recipe(path),
+            stamp: *stamp,
+        };
+        if let Some(hit) = try_hit(hash, tag) {
+            if let Some(previews) = previews {
+                previews.note(path, stat, hash);
+            }
+            return (before, Some((hash.to_string(), tag)), Some(hit));
+        }
+    }
     let key = before.and_then(|stat| match greycard_library::hash_file(path) {
         Ok(hash) => Some((hash, thumb_tag(path, stat))),
         Err(e) => {
@@ -167,21 +264,7 @@ pub(super) fn thumb_lookup(
             None
         }
     });
-    let from_edit = key.as_ref().and_then(|(hash, _)| {
-        let edited = edited?;
-        edited.lookup(hash, size, edited.shows(frame))
-    });
-    let hit = from_edit.or_else(|| {
-        key.as_ref()
-            .and_then(|(hash, tag)| {
-                cache
-                    .lock()
-                    .expect("thumbnail cache")
-                    .as_mut()
-                    .and_then(|c| c.get(hash, size, *tag))
-            })
-            .map(|t| cut_to_camera(t, path, edited, false))
-    });
+    let hit = key.as_ref().and_then(|(hash, tag)| try_hit(hash, *tag));
     if let (Some(previews), Some(stat), Some((hash, _))) = (previews, before, key.as_ref()) {
         previews.note(path, stat, hash);
     }
@@ -199,6 +282,7 @@ pub(super) fn thumb_lookup(
 /// changing — its length or its time moved — is shown but not kept: it
 /// may be of a file half written, and kept under the key the finished
 /// file will have.
+#[cfg(test)]
 pub(super) fn cached_thumbnail_noting(
     cache: &ThumbCache,
     previews: Option<&crate::previews::Previews>,
@@ -207,8 +291,30 @@ pub(super) fn cached_thumbnail_noting(
     size: u32,
     make: impl FnOnce(&std::path::Path, u32) -> anyhow::Result<(u32, u32, Vec<u8>)>,
 ) -> anyhow::Result<(Thumb, bool)> {
+    cached_thumbnail_indexed(cache, previews, edited, None, None, frame, size, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_thumbnail_indexed(
+    cache: &ThumbCache,
+    previews: Option<&crate::previews::Previews>,
+    edited: Option<&crate::edited_pictures::Edited>,
+    index_keys: Option<&IndexKeys>,
+    network_roots: Option<&NetworkRoots>,
+    frame: &Frame,
+    size: u32,
+    make: impl FnOnce(&std::path::Path, u32) -> anyhow::Result<(u32, u32, Vec<u8>)>,
+) -> anyhow::Result<(Thumb, bool)> {
     let path = frame.path.as_path();
-    let (before, key, hit) = thumb_lookup(cache, frame, size, previews, edited);
+    let (before, key, hit) = thumb_lookup_indexed(
+        cache,
+        frame,
+        size,
+        previews,
+        edited,
+        index_keys,
+        network_roots,
+    );
     if let Some(thumb) = hit {
         return Ok((thumb, true));
     }
@@ -221,9 +327,7 @@ pub(super) fn cached_thumbnail_noting(
                 "thumbnail {}: the file changed while it was made; not cached",
                 path.display()
             );
-        } else if let Some(c) = cache.lock().expect("thumbnail cache").as_mut()
-            && let Err(e) = c.put(&hash, size, tag, &thumb)
-        {
+        } else if let Err(e) = cache_put_unlocked(cache, &hash, size, tag, &thumb) {
             tracing::debug!("thumbnail {}: not cached: {e}", path.display());
         }
     }
@@ -1051,5 +1155,86 @@ mod tests {
             thumbnail_of_working(&textured, size),
             (ew as u32, eh as u32, before)
         );
+    }
+
+    #[test]
+    fn network_indexed_key_serves_warm_thumbnail_after_source_is_removed() {
+        let dir = crate::testing::scratch_dir("thumb-network-indexed");
+        let cache_dir = dir.join("cache");
+        let net_root = dir.join("nas");
+        std::fs::create_dir_all(&net_root).unwrap();
+        let file = net_root.join("shot.png");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([120, 80, 200]))
+            .save(&file)
+            .unwrap();
+
+        let stat = file_stat(&file).unwrap();
+        let hash = greycard_library::hash_file(&file).unwrap();
+        let tag = thumb_tag(&file, stat);
+
+        let cache: ThumbCache = Arc::new(Mutex::new(Some(greycard_library::thumbs::Thumbs::at(
+            &cache_dir,
+            1024 * 1024,
+        ))));
+        let frame = Frame::file(&file);
+        let (_, cached) =
+            cached_thumbnail_noting(&cache, None, None, &frame, 176, thumbnail).unwrap();
+        assert!(!cached);
+
+        // Remove the source file so any stat() or hash_file() on it fails.
+        std::fs::remove_file(&file).unwrap();
+
+        let index_keys: IndexKeys = Arc::new(std::sync::RwLock::new(HashMap::from([(
+            file.clone(),
+            (hash, tag.stamp),
+        )])));
+        let network_roots: NetworkRoots = Arc::new(std::sync::RwLock::new(vec![net_root.clone()]));
+
+        let (thumb, hit) = cached_thumbnail_indexed(
+            &cache,
+            None,
+            None,
+            Some(&index_keys),
+            Some(&network_roots),
+            &frame,
+            176,
+            thumbnail,
+        )
+        .unwrap();
+        assert!(hit);
+        assert_eq!((thumb.width, thumb.height), (32, 24));
+        crate::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn cache_get_unlocked_round_trips_and_clears_corrupted_entries() {
+        let dir = crate::testing::scratch_dir("thumb-unlocked");
+        let cache: ThumbCache = Arc::new(Mutex::new(Some(greycard_library::thumbs::Thumbs::at(
+            &dir,
+            1024 * 1024,
+        ))));
+        let tag = Tag {
+            recipe: THUMB_RECIPE,
+            stamp: 42,
+        };
+        let thumb = Thumb {
+            width: 4,
+            height: 4,
+            rgb: vec![99; 4 * 4 * 3],
+        };
+        cache_put_unlocked(&cache, "abcd1234", 176, tag, &thumb).unwrap();
+        let got = cache_get_unlocked(&cache, "abcd1234", 176, tag).unwrap();
+        assert_eq!((got.width, got.height), (4, 4));
+
+        let entry = cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entry_path("abcd1234", 176, tag);
+        std::fs::write(&entry, b"corrupt").unwrap();
+        assert!(cache_get_unlocked(&cache, "abcd1234", 176, tag).is_none());
+        assert!(!entry.exists());
+        crate::testing::remove_dir_retry(&dir);
     }
 }

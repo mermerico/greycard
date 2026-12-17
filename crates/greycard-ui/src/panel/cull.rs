@@ -720,11 +720,16 @@ fn stand_in_edit(st: &mut State) {
     }
     let size = hold.size;
     let path = st.path_of(c).clone();
+    let hash = st
+        .from_row
+        .get(st.file_of(c))
+        .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()));
     let whole = crop_stored(st, c);
     st.culling.prefetch.want(vec![
         cull::Want::of_file(c, path.clone(), size)
             .of_version(st.cells[c].version.clone())
             .with_picture(companion_picture(&st.views.companions, &path))
+            .with_hash(hash)
             .whole(whole),
     ]);
 }
@@ -1220,6 +1225,11 @@ pub(crate) fn cull_refresh(st: &mut State) {
     let path_of = |c: usize| files[cells[c].file].clone();
     let picture_of = |c: usize| companion_picture(&st.views.companions, &files[cells[c].file]);
     let version_of = |c: usize| cells[c].version.clone();
+    let hash_of = |c: usize| {
+        from_row
+            .get(cells[c].file)
+            .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()))
+    };
     let frames: Vec<usize> = order.iter().map(|&r| st.views.shown[r]).collect();
     // The frames an arrow shows next, one each side: read as the frame
     // shown is, never waiting at the gate, so the next arrow is quick
@@ -1244,6 +1254,7 @@ pub(crate) fn cull_refresh(st: &mut State) {
                     cull::Want::for_loupe(f, path_of(f), 0)
                         .of_version(version_of(f))
                         .with_picture(picture_of(f))
+                        .with_hash(hash_of(f))
                         .shown(true),
                 );
             }
@@ -1298,6 +1309,7 @@ pub(crate) fn cull_refresh(st: &mut State) {
             cull::Want::for_loupe(f, path_of(f), size)
                 .of_version(version_of(f))
                 .with_picture(picture_of(f))
+                .with_hash(hash_of(f))
                 .camera_only(camera)
                 .shown(whole.contains(&f) || next.contains(&f)),
         );
@@ -1534,6 +1546,10 @@ pub(crate) fn start_placeholder(st: &mut State, app: &App, cell: usize) {
     // against the cell's key, and a version's picture asked as its
     // file's would be dropped there.
     let version = st.cells[cell].version.clone();
+    let hash = st
+        .from_row
+        .get(st.file_of(cell))
+        .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()));
     let mut wants = Vec::new();
     if let Some(key) = local {
         wants.push(
@@ -1547,6 +1563,7 @@ pub(crate) fn start_placeholder(st: &mut State, app: &App, cell: usize) {
             cull::Want::of_file(cell, path.clone(), size)
                 .of_version(version)
                 .with_picture(companion_picture(&st.views.companions, &path))
+                .with_hash(hash)
                 .whole(whole),
         );
     }
@@ -1688,6 +1705,10 @@ fn ask_full_stand_in(st: &mut State, cell: usize) {
     let whole = crop_stored(st, cell);
     let path = st.path_of(cell).clone();
     let version = st.cells[cell].version.clone();
+    let hash = st
+        .from_row
+        .get(st.file_of(cell))
+        .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()));
     let picture = companion_picture(&st.views.companions, &path);
     let Some(hold) = st.culling.hold.as_mut() else {
         return;
@@ -1700,6 +1721,7 @@ fn ask_full_stand_in(st: &mut State, cell: usize) {
         cull::Want::of_file(cell, path, 0)
             .of_version(version)
             .with_picture(picture)
+            .with_hash(hash)
             .whole(whole),
     );
 }
@@ -2783,10 +2805,15 @@ pub(crate) fn ask_whole(st: &mut State) {
         {
             cull.full_asked.insert(f);
             let path = st.files[st.cells[f].file].clone();
+            let hash = st
+                .from_row
+                .get(st.cells[f].file)
+                .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()));
             asks.push(
                 cull::Want::for_loupe(f, path.clone(), 0)
                     .of_version(st.cells[f].version.clone())
                     .with_picture(companion_picture(&st.views.companions, &path))
+                    .with_hash(hash)
                     .shown(true),
             );
         }

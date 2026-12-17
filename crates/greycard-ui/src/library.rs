@@ -3533,6 +3533,9 @@ pub(crate) fn refresh_ids(st: &mut State) -> bool {
                     moved |= crate::rows::apply_row(st, i, &row);
                 }
             }
+            if let Some(worker) = crate::WORKER.with(|w| w.borrow().clone()) {
+                crate::rows::send_index_keys(st, &worker);
+            }
         }
         Some(Err(e)) => tracing::debug!("index: {e}; the rows standing in kept"),
         None => {}

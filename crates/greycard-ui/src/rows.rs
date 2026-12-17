@@ -2270,6 +2270,18 @@ fn note_camera_of_row(path: &std::path::Path, row: &RowMeta) -> bool {
     }
 }
 
+/// Push the indexed `(hash, stamp)` map of the open list to `worker`
+/// so warm thumbnail cache lookups can avoid network `stat`/`hash_file`.
+pub(crate) fn send_index_keys(st: &State, worker: &Worker) {
+    let keys: std::collections::HashMap<std::path::PathBuf, (String, u64)> = st
+        .files
+        .iter()
+        .zip(&st.from_row)
+        .filter_map(|(path, row)| Some((path.clone(), row.key.clone()?)))
+        .collect();
+    worker.set_index_keys(keys);
+}
+
 /// Cell `c`, which may show a picture already, asked for it again:
 /// the ask noted by frame, with when, until a picture the worker began
 /// after it lands (`deliver::take_thumbnail`). A list renumbered before

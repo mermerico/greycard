@@ -382,7 +382,11 @@ fn want(st: &mut State) {
         }
         let plan = crate::panel::cull::loupe_plan(st, f);
         let picture = crate::panel::cull::companion_picture(&st.views.companions, &frame.path);
-        match tile_want(f, &frame, lb.size, plan, picture) {
+        let hash = st
+            .from_row
+            .get(st.file_of(f))
+            .and_then(|r| r.key.as_ref().map(|(h, _)| h.clone()));
+        match tile_want(f, &frame, lb.size, plan, picture).map(|w| w.with_hash(hash)) {
             Some(want) => wants.push(want),
             None => out_of_reach.push(frame),
         }

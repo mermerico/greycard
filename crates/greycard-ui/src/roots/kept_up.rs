@@ -154,6 +154,7 @@ pub(crate) fn merge(
         for (i, row) in hits {
             moved |= rows::apply_row(st, i, row);
         }
+        rows::send_index_keys(st, worker);
     }
     let was = st.current.and_then(|c| st.path_at(c)).cloned();
     // Followed while the worker held it: opened again under its new
@@ -277,7 +278,9 @@ pub(crate) fn merge(
     if rows.is_none() {
         crate::library::refresh_ids(st);
     }
-    // Which frames show their edit, before any picture is asked for.
+    // Which frames show their edit, and their indexed cache keys, before
+    // any picture is asked for.
+    rows::send_index_keys(st, worker);
     crate::edited::note_list(st, worker);
     let hidden = rebuild_browser(st, app);
     if renumbered {
