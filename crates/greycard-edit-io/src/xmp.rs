@@ -620,7 +620,9 @@ fn read_doc(doc: &roxmltree::Document<'_>) -> Packet {
     let mut flag_is_ours = false;
     for desc in descriptions(doc) {
         for a in desc.attributes() {
-            if let Some(prop) = prop_of(a.namespace(), a.name()) {
+            if a.namespace() == Some(XMP_DM) && a.name() == "pick" {
+                put_dm_pick(&mut packet, a.value(), flag_is_ours);
+            } else if let Some(prop) = prop_of(a.namespace(), a.name()) {
                 put(&mut packet, prop, a.value(), &mut flag_is_ours);
             }
         }
@@ -634,6 +636,12 @@ fn read_doc(doc: &roxmltree::Document<'_>) -> Packet {
                         .filter(|p| !p.is_empty())
                         .collect(),
                 );
+                continue;
+            }
+            if tag.namespace() == Some(XMP_DM) && tag.name() == "pick" {
+                if let Some(text) = child.text() {
+                    put_dm_pick(&mut packet, text, flag_is_ours);
+                }
                 continue;
             }
             let Some(prop) = prop_of(tag.namespace(), tag.name()) else {
@@ -659,6 +667,23 @@ fn read_doc(doc: &roxmltree::Document<'_>) -> Packet {
         }
     }
     packet
+}
+
+/// Map Lightroom / Pelli `xmpDM:pick` (`1` / `-1`) to Pick or Reject when no
+/// explicit `greycard:Flag` was already read.
+fn put_dm_pick(packet: &mut Packet, value: &str, flag_is_ours: bool) {
+    if flag_is_ours {
+        return;
+    }
+    if let Ok(n) = value.trim().parse::<i32>() {
+        if n > 0 {
+            packet.meta.flag = Flag::Pick;
+            packet.mark(Prop::Flag);
+        } else if n < 0 {
+            packet.meta.flag = Flag::Reject;
+            packet.mark(Prop::Flag);
+        }
+    }
 }
 
 /// One value into the packet, read loosely: what makes no sense here
@@ -1550,6 +1575,10 @@ fn raw_and_its_jpegs(frame: &Path, others: &[PathBuf]) -> bool {
 const XMP_MM: &str = "http://ns.adobe.com/xap/1.0/mm/";
 /// Photo Mechanic's own, for its color class and tag.
 const PHOTO_MECHANIC: &str = "http://ns.camerabits.com/photomechanic/1.0/";
+/// Adobe Dynamic Media (`xmpDM:pick`, `xmpDM:good`) used by Lightroom and Pelli Instant.
+const XMP_DM: &str = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+/// Pelli Instant culling metadata namespace.
+const PELLI: &str = "https://pelli.io/ns/cull/1.0/";
 
 /// Whether a packet is a culling tool's, as FastRawViewer and Photo
 /// Mechanic write one: an `xmp:Rating` or an `xmp:Label`, and beside
@@ -1578,10 +1607,13 @@ fn culled_only(doc: &roxmltree::Document<'_>, extension: &str) -> bool {
         for (ns, name, value) in attributes.chain(children) {
             match (ns, name) {
                 (Some(XMP), "Rating" | "Label") => says = true,
+                (Some(XMP_DM), "pick") => says = true,
                 (Some(XMP), "MetadataDate" | "ModifyDate" | "CreateDate" | "CreatorTool")
                 | (Some(XMP_MM), "DocumentID" | "InstanceID" | "OriginalDocumentID")
                 | (Some(TIFF), "Orientation")
-                | (Some(PHOTO_MECHANIC), "ColorClass" | "Tagged" | "Prefs" | "PMVersion") => {}
+                | (Some(PHOTO_MECHANIC), "ColorClass" | "Tagged" | "Prefs" | "PMVersion")
+                | (Some(XMP_DM), "good")
+                | (Some(PELLI), _) => {}
                 // The one fact that says outright the file is the JPEG's.
                 (Some(DC), "format")
                     if value.is_none_or(|v| !v.trim().eq_ignore_ascii_case("image/jpeg")) => {}
@@ -1863,6 +1895,19 @@ fn taken_over(meta: &Meta, said: &Packet, now: &Culled, was: Option<&Culled>) ->
         } else {
             Label::None
         };
+    }
+    match was {
+        Some(_) if rating.is_some() || label => {
+            if said.has(Prop::Flag) && said.meta.flag != Flag::None {
+                out.flag = said.meta.flag;
+            } else if !said.has(Prop::Flag) && out.flag == Flag::Pick {
+                out.flag = Flag::None;
+            }
+        }
+        None if out.flag == Flag::None && said.has(Prop::Flag) && said.meta.flag != Flag::None => {
+            out.flag = said.meta.flag;
+        }
+        _ => {}
     }
     out
 }
@@ -4074,5 +4119,87 @@ mod tests {
         std::fs::write(short_path(&other), GEOTAGGED).unwrap();
         assert_eq!(position_beside(&other), None);
         greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn pelli_shared_xmp_beside_raw_and_jpeg_adopts_rating_label_and_flag() {
+        let dir = tempdir("pelli-shared");
+        let raw_keep = dir.join("DSC05909.ARW");
+        std::fs::write(&raw_keep, b"raw").unwrap();
+        std::fs::write(dir.join("DSC05909.JPG"), b"jpg").unwrap();
+        std::fs::write(
+            dir.join("DSC05909.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Pelli Instant">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+    xmlns:pelli="https://pelli.io/ns/cull/1.0/"
+   xmp:Rating="3"
+   xmp:Label="Green"
+   xmpDM:pick="1"
+   xmpDM:good="true"
+   pelli:Score="90.5"
+   pelli:Verdict="keep"
+   pelli:Reasons=""
+   pelli:Rating="3"
+   pelli:Label="green"
+   pelli:Pick="1"/>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let mut keep = greycard_edit::Sidecar::default();
+        assert!(adopt(&raw_keep, &mut keep, || None).meta);
+        assert_eq!(
+            (keep.meta.rating, keep.meta.label, keep.meta.flag),
+            (3, Label::Green, Flag::Pick)
+        );
+
+        let raw_rej = dir.join("DSC05912.ARW");
+        std::fs::write(&raw_rej, b"raw").unwrap();
+        std::fs::write(dir.join("DSC05912.JPG"), b"jpg").unwrap();
+        std::fs::write(
+            dir.join("DSC05912.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="Pelli Instant">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+    xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/"
+    xmlns:pelli="https://pelli.io/ns/cull/1.0/"
+   xmp:Rating="-1"
+   xmp:Label="Red"
+   xmpDM:pick="-1"
+   xmpDM:good="false"
+   pelli:Score="84.6"
+   pelli:Verdict="reject"
+   pelli:Reasons="duplicate"
+   pelli:Rating="-1"
+   pelli:Label="red"
+   pelli:Pick="-1"/>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+        )
+        .unwrap();
+
+        let mut rej = greycard_edit::Sidecar::default();
+        assert!(adopt(&raw_rej, &mut rej, || None).meta);
+        assert_eq!(
+            (rej.meta.rating, rej.meta.label, rej.meta.flag),
+            (0, Label::Red, Flag::Reject)
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn greycard_flag_wins_over_xmpdm_pick_in_either_order() {
+        for xml in [
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:greycard="https://greycard.org/ns/1.0/" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" greycard:Flag="none" xmpDM:pick="1"/></rdf:RDF></x:xmpmeta>"#,
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:greycard="https://greycard.org/ns/1.0/" xmlns:xmpDM="http://ns.adobe.com/xmp/1.0/DynamicMedia/" xmpDM:pick="1" greycard:Flag="none"/></rdf:RDF></x:xmpmeta>"#,
+        ] {
+            let p = read(xml).unwrap();
+            assert_eq!(p.meta.flag, Flag::None, "{xml}");
+        }
     }
 }
