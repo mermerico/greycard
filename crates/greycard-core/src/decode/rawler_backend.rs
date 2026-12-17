@@ -531,7 +531,7 @@ impl Decoder for RawlerDecoder {
     fn decode_path(&self, path: &Path) -> Result<RawFrame> {
         guarded(
             || half_copy_at(path),
-            || Ok(decode_source(&mapped(path)?)?.0),
+            || Ok(decode_source(&read_whole(path)?.0)?.0),
         )
     }
 }
@@ -540,7 +540,10 @@ impl RawlerDecoder {
     /// Decode a file and also return the metadata rawler reads from it, for
     /// passing on to an output that carries EXIF (see [`crate::dng`]).
     pub fn decode_path_with_metadata(&self, path: &Path) -> Result<(RawFrame, RawMetadata)> {
-        guarded(|| half_copy_at(path), || decode_source(&mapped(path)?))
+        guarded(
+            || half_copy_at(path),
+            || decode_source(&read_whole(path)?.0),
+        )
     }
 
     /// [`Decoder::decode_path`] from the whole file read into memory, not
@@ -5515,9 +5518,9 @@ mod tests {
                 "{name}"
             );
             assert_eq!(maps_under(&folder), 0, "{name} mapped");
-            // The decode the editor opens a frame with still maps.
+            // Sequential read (`read_whole`) never maps the file either.
             let _ = RawlerDecoder.decode_path(&path);
-            assert_eq!(maps_under(&folder), 1, "{name}");
+            assert_eq!(maps_under(&folder), 0, "{name}");
         }
         // Not a raw by its name: the probe reads nothing.
         let clip = dir.join("clip.mov");
@@ -6321,7 +6324,7 @@ pub fn white_path(path: &Path) -> Result<CameraWhite> {
 }
 
 fn white_unguarded(path: &Path) -> Result<CameraWhite> {
-    let source = mapped(path)?;
+    let (source, _) = read_whole(path)?;
     let decoder = ::rawler::get_decoder(&source).map_err(decoder_error)?;
     let image = decoder
         .raw_image(&source, &RawDecodeParams::default(), true)
