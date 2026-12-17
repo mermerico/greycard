@@ -119,7 +119,38 @@ pub(crate) fn lenses(
                 println!("covers        {line}");
             }
         }
-        None => println!("profile       none"),
+        None => {
+            let adobe = greycard_edit_io::profiles::store_dir().and_then(|dir| {
+                greycard_lens::lcp::auto_match_in(
+                    &dir,
+                    Some(&db),
+                    (&frame.make, &frame.model, shot, true),
+                )
+            });
+            match adobe {
+                Some((listed, p, crop)) => {
+                    let (lo, hi) = p.focal_range();
+                    println!(
+                        "profile       {} (Adobe, {}; crop {}, focal {:.0}-{:.0}mm, {} samples)",
+                        listed.lens,
+                        listed.file,
+                        p.crop_factor,
+                        lo,
+                        hi,
+                        p.samples.len()
+                    );
+                    let c = p.correction(
+                        frame.width,
+                        frame.height,
+                        crop,
+                        shot,
+                        greycard_lens::Wanted::ALL,
+                    );
+                    println!("correction    {}", correction_words(&c));
+                }
+                None => println!("profile       none"),
+            }
+        }
     }
     Ok(())
 }

@@ -320,6 +320,28 @@ pub fn named_in(
     }
 }
 
+/// Automatic Adobe `.lcp` match from the user's profile folder when
+/// the lensfun database has no profile for the file.
+pub fn auto_lcp(
+    identity: Identity,
+    db: Option<&Database>,
+) -> Option<(lcp::Listed, Arc<greycard_lens::Lcp>, f32)> {
+    auto_lcp_in(
+        identity,
+        db,
+        greycard_edit_io::profiles::store_dir().as_deref(),
+    )
+}
+
+/// [`auto_lcp`] with the profile directory named.
+pub fn auto_lcp_in(
+    identity: Identity,
+    db: Option<&Database>,
+    profiles: Option<&Path>,
+) -> Option<(lcp::Listed, Arc<greycard_lens::Lcp>, f32)> {
+    lcp::auto_match_in(profiles?, db, identity)
+}
+
 /// [`profile_correction`] with the profile directory named.
 pub fn profile_correction_in(
     (width, height): (usize, usize),
@@ -332,22 +354,38 @@ pub fn profile_correction_in(
     if !lens.wants_profile() {
         return None;
     }
-    let path;
-    let pick = match &lens.chosen {
-        LensChoice::FromFile => Pick::FromFile,
-        LensChoice::Database(name) => Pick::Named(name),
+    match &lens.chosen {
+        LensChoice::FromFile => greycard_lens::picked_correction(
+            db,
+            (make, model, shot, raw),
+            Pick::FromFile,
+            (width, height),
+            orientation,
+        )
+        .or_else(|| {
+            auto_lcp_in((make, model, shot, raw), db, profiles).map(|(_, p, crop)| {
+                p.correction(width, height, crop, shot, greycard_lens::Wanted::ALL)
+                    .oriented(orientation)
+            })
+        }),
+        LensChoice::Database(name) => greycard_lens::picked_correction(
+            db,
+            (make, model, shot, raw),
+            Pick::Named(name),
+            (width, height),
+            orientation,
+        ),
         LensChoice::Lcp(file) => {
-            path = lcp::path_in(profiles?, file)?;
-            Pick::Adobe(&path)
+            let path = lcp::path_in(profiles?, file)?;
+            greycard_lens::picked_correction(
+                db,
+                (make, model, shot, raw),
+                Pick::Adobe(&path),
+                (width, height),
+                orientation,
+            )
         }
-    };
-    greycard_lens::picked_correction(
-        db,
-        (make, model, shot, raw),
-        pick,
-        (width, height),
-        orientation,
-    )
+    }
 }
 
 /// What the picker offers for a file: the database's lenses for its
@@ -1645,5 +1683,44 @@ mod tests {
         }
         open("later");
         open("later");
+    }
+
+    #[test]
+    fn from_file_falls_back_to_matching_adobe_lcp_when_lensfun_lacks_lens() {
+        let dir = crate::testing::scratch_dir("lens-from-file-lcp");
+        let tamron = LCP
+            .replace("MODEL", "Sony ILCE-7M2")
+            .replace("RAW", "True")
+            .replace("Hand 35mm", "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069")
+            .replace(
+                "stCamera:FocalLength=\"35\"",
+                "stCamera:FocalLength=\"100\"",
+            );
+        std::fs::write(dir.join("tamron.lcp"), tamron).unwrap();
+        let _ = lcp::refresh_in(&dir, true);
+
+        let mut db = Database::default();
+        db.read_xml(
+            r#"<lensdatabase version="2"><camera><maker>Sony</maker>
+            <model>Sony ILCE-7M2</model><mount>Sony E</mount>
+            <cropfactor>1</cropfactor></camera></lensdatabase>"#,
+        )
+        .unwrap();
+
+        let shot = Shot {
+            lens_model: Some("50-300mm F4.5-6.3 Di III VC VXD".into()),
+            focal_length: Some(100.0),
+            ..Default::default()
+        };
+        let c = profile_correction_in(
+            (600, 400),
+            Orientation::Normal,
+            ("SONY", "ILCE-7M2", &shot, true),
+            &greycard_edit::Lens::default(),
+            Some(&db),
+            Some(&dir),
+        );
+        assert!(c.is_some());
+        crate::testing::remove_dir_retry(&dir);
     }
 }

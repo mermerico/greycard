@@ -90,12 +90,10 @@ pub(super) fn open(
     Ok((Input::Raw(Arc::new(f)), m))
 }
 
-/// What the lens database says of a file.
+/// What the lens database and Adobe profiles make of a file.
 pub(super) fn lens_report(db: Option<&greycard_lens::Database>, input: &Input) -> LensReport {
-    let Some(db) = db else {
-        return LensReport::NoDatabase;
-    };
     let (make, model, shot) = input.identity();
+    let raw = input.is_raw();
     let named = shot.lens_model.as_deref();
     // A merge another program made gets no profile by itself
     // (`greycard_lens::picked_correction`): said as a lens with none.
@@ -104,45 +102,65 @@ pub(super) fn lens_report(db: Option<&greycard_lens::Database>, input: &Input) -
             LensReport::Unknown(n.to_string())
         });
     }
-    match db.profile_for(make, model, shot, input.is_raw()) {
-        Some(p) => {
-            tracing::info!(
-                "lens {}: {}{}{}{}",
-                named.unwrap_or("not recorded"),
-                p.name(),
-                if p.camera.is_some() {
-                    ""
-                } else {
-                    ", body not in the database"
-                },
-                if p.from_body {
-                    ", the fixed lens of the body"
-                } else {
-                    ""
-                },
-                if p.measured_on_smaller_sensor() {
-                    format!(
-                        ", measured on a smaller sensor (the corners reach r={:.2}; the vignetting is held at its edge past r=1)",
-                        p.reach()
-                    )
-                } else {
-                    String::new()
-                }
-            );
-            LensReport::Found {
-                lens: p.name().to_string(),
-                camera: p.camera.is_some(),
-                smaller_sensor: p.measured_on_smaller_sensor(),
-                carries: crate::lens::Carries::of_profile(&p, shot),
+    if let Some(p) = db.and_then(|db| db.profile_for(make, model, shot, raw)) {
+        tracing::info!(
+            "lens {}: {}{}{}{}",
+            named.unwrap_or("not recorded"),
+            p.name(),
+            if p.camera.is_some() {
+                ""
+            } else {
+                ", body not in the database"
+            },
+            if p.from_body {
+                ", the fixed lens of the body"
+            } else {
+                ""
+            },
+            if p.measured_on_smaller_sensor() {
+                format!(
+                    ", measured on a smaller sensor (the corners reach r={:.2}; the vignetting is held at its edge past r=1)",
+                    p.reach()
+                )
+            } else {
+                String::new()
             }
+        );
+        return LensReport::Found {
+            lens: p.name().to_string(),
+            camera: p.camera.is_some(),
+            smaller_sensor: p.measured_on_smaller_sensor(),
+            carries: crate::lens::Carries::of_profile(&p, shot),
+            source: super::LensSource::Lensfun,
+        };
+    }
+    if let Some((listed, p, crop)) = crate::lens::auto_lcp((make, model, shot, raw), db) {
+        let camera = db.and_then(|db| db.camera(make, model)).is_some() || p.made_on(make, model);
+        let smaller_sensor = p.crop_factor / crop > 1.01;
+        let carries =
+            crate::lens::Carries::of(&p.correction(3, 2, crop, shot, greycard_lens::Wanted::ALL));
+        tracing::info!(
+            "lens {}: {} (Adobe)",
+            named.unwrap_or("not recorded"),
+            listed.lens
+        );
+        return LensReport::Found {
+            lens: listed.lens,
+            camera,
+            smaller_sensor,
+            carries,
+            source: super::LensSource::Adobe(listed.file),
+        };
+    }
+    if db.is_none() {
+        return LensReport::NoDatabase;
+    }
+    match named {
+        Some(name) => {
+            tracing::warn!("lens {name} on {make} {model}: not in the database");
+            LensReport::Unknown(name.to_string())
         }
-        None => match named {
-            Some(name) => {
-                tracing::warn!("lens {name} on {make} {model}: not in the database");
-                LensReport::Unknown(name.to_string())
-            }
-            None => LensReport::NoLensName,
-        },
+        None => LensReport::NoLensName,
     }
 }
 

@@ -66,7 +66,7 @@ pub fn tokens(name: &str) -> Vec<String> {
 const NOISE: &[&str] = &["mm", "lens", "the", "asph", "aspherical"];
 
 /// The maker's own tokens, dropped from a name before comparison.
-fn without_maker(tokens: Vec<String>, maker: &str) -> Vec<String> {
+pub(crate) fn without_maker(tokens: Vec<String>, maker: &str) -> Vec<String> {
     without_makers(tokens, [maker])
 }
 
@@ -473,7 +473,7 @@ fn on(name: &[String], line: &[&str]) -> bool {
 
 /// The lines of `maker`'s, when it is one of [`LINES`], and whether
 /// its names' lines are read as a set.
-fn lines_of(maker: &str) -> Option<(&'static str, Lines, bool)> {
+pub(crate) fn lines_of(maker: &str) -> Option<(&'static str, Lines, bool)> {
     let first = tokens(maker).into_iter().next()?;
     LINES
         .iter()
@@ -489,7 +489,12 @@ fn lines_of(maker: &str) -> Option<(&'static str, Lines, bool)> {
 /// its mount, not that it is a Nikkor). With its own maker's sibling
 /// refused (see [`contradicts`]) or absent, a 50 mm f/1.8 of anyone's
 /// would otherwise do.
-fn strays(named: &[String], lens_make: Option<&str>, maker: &str, db: &[String]) -> bool {
+pub(crate) fn strays(
+    named: &[String],
+    lens_make: Option<&str>,
+    maker: &str,
+    db: &[String],
+) -> bool {
     let brand = named.first().and_then(|first| {
         LINES
             .iter()
@@ -537,7 +542,7 @@ fn strays(named: &[String], lens_make: Option<&str>, maker: &str, db: &[String])
 /// maker's line in a word of two letters or more, which no maker shares
 /// ("FE" against Canon's "RF"). A name with no such word contradicts
 /// nothing.
-fn contradicts(file: &[String], db: &[String], maker: &str) -> bool {
+pub(crate) fn contradicts(file: &[String], db: &[String], maker: &str) -> bool {
     let Some((first, lines, whole)) = lines_of(maker) else {
         return false;
     };
