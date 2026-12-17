@@ -792,9 +792,14 @@ fn file_lens<'a>(
     options: &'a [greycard_engine::lens::LensOption],
 ) -> Option<&'a greycard_engine::lens::LensOption> {
     match report {
-        LensReport::Found { lens, .. } => options
-            .iter()
-            .find(|o| o.choice == greycard_edit::LensChoice::Database(lens.clone())),
+        LensReport::Found { lens, source, .. } => match source {
+            crate::worker::LensSource::Lensfun => options
+                .iter()
+                .find(|o| o.choice == greycard_edit::LensChoice::Database(lens.clone())),
+            crate::worker::LensSource::Adobe(file) => options
+                .iter()
+                .find(|o| o.choice == greycard_edit::LensChoice::Lcp(file.clone())),
+        },
         LensReport::Unknown(name) => options
             .iter()
             .find(|o| lens_name(o).is_some_and(|n| n.eq_ignore_ascii_case(name))),
@@ -1260,7 +1265,17 @@ fn show_lens_as(
 fn lens_source(report: &LensReport, chosen: &greycard_edit::LensChoice) -> Option<String> {
     use greycard_edit::LensChoice;
     match chosen {
-        LensChoice::FromFile => matches!(report, LensReport::Found { .. }).then(lensfun),
+        LensChoice::FromFile => match report {
+            LensReport::Found {
+                source: crate::worker::LensSource::Lensfun,
+                ..
+            } => Some(lensfun()),
+            LensReport::Found {
+                source: crate::worker::LensSource::Adobe(_),
+                ..
+            } => Some(tr!("Adobe")),
+            _ => None,
+        },
         LensChoice::Database(_) => Some(lensfun()),
         LensChoice::Lcp(_) => Some(
             // Lens section, after the lens name: profile from an Adobe .lcp file

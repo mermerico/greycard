@@ -1030,6 +1030,7 @@ fn a_picture_opens_with_its_lens_shown_and_its_corrections_off() {
                 camera: true,
                 smaller_sensor: false,
                 carries: greycard_engine::lens::Carries::ALL,
+                source: crate::worker::LensSource::Lensfun,
             },
             lens_options: Vec::new(),
             kind: crate::worker::SourceKind::Picture {
@@ -1093,6 +1094,7 @@ fn the_lens_picker_lists_the_options_and_keeps_the_choice() {
         camera: true,
         smaller_sensor: false,
         carries: greycard_engine::lens::Carries::ALL,
+        source: crate::worker::LensSource::Lensfun,
     };
     let strings = |m: ModelRc<slint::SharedString>| -> Vec<String> {
         m.iter().map(|s| s.to_string()).collect()
@@ -1186,6 +1188,7 @@ fn a_lens_switch_stands_down_for_what_the_profile_has_not() {
         camera: true,
         smaller_sensor: false,
         carries: no_vignetting,
+        source: crate::worker::LensSource::Lensfun,
     };
     let enabled = |id: &str| {
         let id = format!("LensSection::{id}");
@@ -1326,6 +1329,7 @@ fn a_screen_reader_presses_a_lens_switch_as_a_click_does() {
             vignetting: false,
             ..Carries::ALL
         },
+        source: crate::worker::LensSource::Lensfun,
     };
     show_lens(&found, &[], &LensChoice::FromFile, &app);
     let switch = |id: &str| {
@@ -1543,6 +1547,7 @@ fn another_frame_picked_shows_no_lens_until_its_open_says() {
                     camera: true,
                     smaller_sensor: false,
                     carries: greycard_engine::lens::Carries::ALL,
+                    source: crate::worker::LensSource::Lensfun,
                 },
                 lens_options: Vec::new(),
                 kind: crate::worker::SourceKind::Raw,
@@ -3037,6 +3042,7 @@ fn find_a_lens_ranks_the_matches_before_it_caps_them() {
         camera: true,
         smaller_sensor: false,
         carries: Carries::ALL,
+        source: crate::worker::LensSource::Lensfun,
     };
     {
         let mut st = state.borrow_mut();
@@ -3304,4 +3310,35 @@ fn the_switch_on_the_files_own_profile_is_its_own_render() {
     app.invoke_camera_profile_picked();
     assert!(state.borrow().develop.edit.camera.profile.is_embedded());
     assert_eq!(state.borrow().develop.edit.own_render, Some(false));
+}
+
+#[test]
+fn auto_matched_adobe_profile_reports_adobe_source_and_matches_lcp_row() {
+    use greycard_edit::LensChoice;
+    use greycard_engine::lens::{Carries, LensOption};
+    let (app, _state, _worker) = profile_window();
+    let options = vec![LensOption::new(
+        LensChoice::Lcp("Tamron/Sony/tamron.lcp".into()),
+        "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069".into(),
+        "Tamron".into(),
+        false,
+        Carries::ALL,
+    )];
+    let report = LensReport::Found {
+        lens: "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069".into(),
+        camera: true,
+        smaller_sensor: false,
+        carries: Carries::ALL,
+        source: crate::worker::LensSource::Adobe("Tamron/Sony/tamron.lcp".into()),
+    };
+    show_lens(&report, &options, &LensChoice::FromFile, &app);
+    assert_eq!(
+        app.get_lens_profile(),
+        "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069"
+    );
+    assert_eq!(app.get_lens_source(), "Adobe");
+    assert_eq!(
+        file_lens(&report, &options).map(|o| &o.choice),
+        Some(&LensChoice::Lcp("Tamron/Sony/tamron.lcp".into()))
+    );
 }

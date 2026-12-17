@@ -467,6 +467,14 @@ impl WhiteBase {
     }
 }
 
+/// Where an automatically matched lens profile came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LensSource {
+    Lensfun,
+    /// Relative `.lcp` path under the user's profile folder.
+    Adobe(String),
+}
+
 /// What the lens database made of a file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LensReport {
@@ -480,13 +488,14 @@ pub enum LensReport {
     /// The lens is not in the database.
     Unknown(String),
     /// The lens found, whether the body was, whether the profile was
-    /// measured on a smaller sensor than the body's, and which
-    /// corrections it has for the frame.
+    /// measured on a smaller sensor than the body's, which corrections
+    /// it has for the frame, and which source supplied it.
     Found {
         lens: String,
         camera: bool,
         smaller_sensor: bool,
         carries: crate::lens::Carries,
+        source: LensSource,
     },
 }
 

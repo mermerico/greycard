@@ -890,8 +890,9 @@ fn lcp_path(typed: &str, dir: Option<&std::path::Path>) -> Result<PathBuf> {
 
 /// The lens's corrections on the developed picture, standing at
 /// `orientation` from the sensor: the profile through
-/// `greycard_lens::picked_correction`, as the editor's engine has it,
-/// then the edit's own.
+/// `greycard_lens::picked_correction` (falling back to Adobe `.lcp`
+/// profiles in the user's profile directory), as the editor's engine
+/// has it, then the edit's own.
 fn correct_lens(
     image: &mut WorkingImage,
     (make, model, shot, raw): (&str, &str, &greycard_core::raw::Shot, bool),
@@ -899,7 +900,20 @@ fn correct_lens(
     lens: &greycard_edit::Lens,
     db: Option<&greycard_lens::Database>,
 ) -> Result<()> {
-    // What the database makes of the file, for the log.
+    let profiles_dir = greycard_edit_io::profiles::store_dir();
+    let adobe_match = lens.chosen.is_from_file().then(|| {
+        let has_lensfun = db
+            .and_then(|db| db.profile_for(make, model, shot, raw))
+            .is_some();
+        if has_lensfun {
+            None
+        } else {
+            profiles_dir.as_deref().and_then(|dir| {
+                greycard_lens::lcp::auto_match_in(dir, db, (make, model, shot, raw))
+            })
+        }
+    });
+    // What the database (or Adobe fallback) makes of the file, for the log.
     let _ = db.filter(|_| lens.chosen.is_from_file()).and_then(|db| {
         let l = db.lookup_shot(make, model, shot, raw);
         match (l.lens, l.camera) {
@@ -931,19 +945,19 @@ fn correct_lens(
                         lens.name()
                     );
                 }
-                Some(greycard_lens::Profile {
-                    lens,
-                    camera,
-                    from_body: l.from_body,
-                })
+                Some(p)
             }
             (None, _) => {
-                tracing::warn!(
-                    "no lens profile for {}",
-                    shot.lens_model
-                        .as_deref()
-                        .unwrap_or("a file that names no lens")
-                );
+                if let Some(Some((listed, ..))) = &adobe_match {
+                    tracing::info!("lens profile {} (Adobe)", listed.lens);
+                } else {
+                    tracing::warn!(
+                        "no lens profile for {}",
+                        shot.lens_model
+                            .as_deref()
+                            .unwrap_or("a file that names no lens")
+                    );
+                }
                 None
             }
         }
@@ -953,7 +967,7 @@ fn correct_lens(
         greycard_edit::LensChoice::FromFile => greycard_lens::Pick::FromFile,
         greycard_edit::LensChoice::Database(name) => greycard_lens::Pick::Named(name),
         greycard_edit::LensChoice::Lcp(file) => {
-            path = lcp_path(file, greycard_edit_io::profiles::store_dir().as_deref())?;
+            path = lcp_path(file, profiles_dir.as_deref())?;
             greycard_lens::Pick::Adobe(&path)
         }
     };
@@ -967,6 +981,18 @@ fn correct_lens(
                 (image.width, image.height),
                 orientation,
             )
+            .or_else(|| {
+                adobe_match.flatten().map(|(_, p, crop)| {
+                    p.correction(
+                        image.width,
+                        image.height,
+                        crop,
+                        shot,
+                        greycard_lens::Wanted::ALL,
+                    )
+                    .oriented(orientation)
+                })
+            })
         })
         .flatten();
     if let (

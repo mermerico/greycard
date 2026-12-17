@@ -788,8 +788,10 @@ pub struct Listed {
     /// folders joined by `/`: what an edit stores.
     pub file: String,
     pub path: PathBuf,
-    /// The lens, as the file names it.
+    /// The lens, as the file names it (its `LensPrettyName`, else `Lens`).
     pub lens: String,
+    /// The file's plain `stCamera:Lens` name when different from [`Self::lens`].
+    pub exif_lens: Option<String>,
     pub make: Option<String>,
     pub model: Option<String>,
     pub raw: bool,
@@ -814,14 +816,26 @@ const LARGEST: u64 = 16 * 1024 * 1024;
 /// the develop's, of a few frames.
 const KEEP: usize = 16;
 
+type HeaderRow = (String, Option<String>, Option<String>, Option<String>, bool);
+
 /// A row's fields from the head of a profile: the lens (its pretty
-/// name, else its plain one), the body's make and model, and whether it
-/// was made on raws, each the first value given, as [`Lcp::parse`]
-/// takes them. None when the head names no lens.
-fn header_of(head: &str) -> Option<(String, Option<String>, Option<String>, bool)> {
-    let lens = field(head, "LensPrettyName").or_else(|| field(head, "Lens"))?;
+/// name, else its plain one), the plain name when distinct, the body's
+/// make and model, and whether it was made on raws, each the first
+/// value given, as [`Lcp::parse`] takes them. None when the head names
+/// no lens.
+fn header_of(head: &str) -> Option<HeaderRow> {
+    let pretty = field(head, "LensPrettyName");
+    let plain = field(head, "Lens");
+    let lens = pretty.or_else(|| plain.clone())?;
+    let exif_lens = plain.filter(|p| p != &lens);
     let raw = field(head, "CameraRawProfile").is_none_or(|s| s.eq_ignore_ascii_case("true"));
-    Some((lens, field(head, "Make"), field(head, "Model"), raw))
+    Some((
+        lens,
+        exif_lens,
+        field(head, "Make"),
+        field(head, "Model"),
+        raw,
+    ))
 }
 
 /// The first value of the property `name` in `text` that is not
@@ -894,7 +908,7 @@ struct Header {
     len: u64,
     stamp: Option<SystemTime>,
     /// `None` for a file whose head names no lens, said once.
-    row: Option<(String, Option<String>, Option<String>, bool)>,
+    row: Option<HeaderRow>,
 }
 
 static HEADERS: LazyLock<Mutex<HashMap<PathBuf, Header>>> =
@@ -942,11 +956,12 @@ fn listed(file: String, path: PathBuf) -> Option<Listed> {
             row
         }
     };
-    let (lens, make, model, raw) = row?;
+    let (lens, exif_lens, make, model, raw) = row?;
     Some(Listed {
         file,
         path,
         lens,
+        exif_lens,
         make,
         model,
         raw,
@@ -1218,6 +1233,181 @@ pub fn load(path: &Path) -> Option<Arc<Lcp>> {
         kept.insert(path.to_path_buf(), (stat.0, stat.1, read.clone()));
     }
     read
+}
+
+/// Series/mount prefixes that can start a lens name without being the
+/// lens's maker ("FE 28-70mm", "EF 24-70mm", "Di III ...").
+const SERIES_PREFIXES: &[&str] = &[
+    "fe", "e", "ef", "rf", "af", "dt", "xf", "xc", "gf", "z", "m", "s", "dg", "dc", "di", "fd",
+    "fdn", "fa", "da", "smc", "hd", "sp",
+];
+
+/// Best guess at the lens's maker for [`matching::without_maker`] /
+/// [`matching::contradicts`] / [`matching::strays`]: the lens name's
+/// leading alphabetic word when it isn't a series/mount token, else
+/// the profile body's make.
+fn infer_lens_maker(l: &Listed) -> Option<&str> {
+    if let Some(word) = l.lens.split_whitespace().next() {
+        let lower: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if lower
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+            && !SERIES_PREFIXES.contains(&lower.as_str())
+        {
+            return Some(word);
+        }
+    }
+    l.make.as_deref()
+}
+
+/// Automatically match a frame to the best Adobe `.lcp` in `listed`,
+/// checking mount-compatible profiles before off-mount ones, checking
+/// focal range and sensor-size availability after loading.
+pub fn match_listed(
+    listed: &[Listed],
+    db: Option<&crate::Database>,
+    (make, model, shot, raw): (&str, &str, &Shot, bool),
+) -> Option<(Listed, Arc<Lcp>, f32)> {
+    if shot.merged {
+        return None;
+    }
+    let lens_model = shot.lens_model.as_deref()?;
+    let lens_make = shot.lens_make.as_deref();
+    let named = crate::matching::tokens(lens_model);
+    if named.is_empty() {
+        return None;
+    }
+
+    let body = db.and_then(|db| db.camera(make, model));
+    let taken: Vec<&str> = match (db, body) {
+        (Some(db), Some(c)) => db.mounts_taken(&c.mount),
+        _ => Vec::new(),
+    };
+    let mut cameras: HashMap<(&str, &str), Option<&crate::Camera>> = HashMap::new();
+
+    struct Hit<'a> {
+        listed: &'a Listed,
+        score: f32,
+        made_here: bool,
+        same_mount: bool,
+        on_mount: Option<bool>,
+    }
+
+    let mut on_mount_hits: Vec<Hit> = Vec::new();
+    let mut off_mount_hits: Vec<Hit> = Vec::new();
+
+    for l in listed {
+        let made_here = l.made_on(make, model);
+        if body.is_none() && !made_here {
+            continue;
+        }
+        let mount = match (db, body, l.make.as_deref(), l.model.as_deref()) {
+            _ if made_here => Some((true, true)),
+            (Some(db), Some(c), Some(m), Some(n)) => {
+                let cam = *cameras.entry((m, n)).or_insert_with(|| db.camera(m, n));
+                cam.map(|o| (taken.contains(&o.mount.as_str()), o.mount == c.mount))
+            }
+            _ => None,
+        };
+        let on_mount = mount.map(|(t, _)| t);
+        let same_mount = mount.is_some_and(|(_, s)| s);
+        let same_make = || {
+            l.make
+                .as_deref()
+                .is_some_and(|m| crate::matching::same_maker(m, make))
+        };
+        let off_mount = !(made_here || on_mount.unwrap_or_else(same_make));
+
+        let maker = infer_lens_maker(l).unwrap_or("");
+        let mut best_score: Option<f32> = None;
+        for cand in std::iter::once(l.lens.as_str()).chain(l.exif_lens.as_deref()) {
+            let file = crate::matching::without_maker(named.clone(), maker);
+            let cand_tok = crate::matching::without_maker(crate::matching::tokens(cand), maker);
+            if crate::matching::contradicts(&file, &cand_tok, maker)
+                || crate::matching::strays(&named, lens_make, maker, &cand_tok)
+            {
+                continue;
+            }
+            let Some(mut s) = crate::matching::score(&file, &cand_tok) else {
+                continue;
+            };
+            if lens_make
+                .is_some_and(|mk| !maker.is_empty() && crate::matching::same_maker(maker, mk))
+            {
+                s += 0.05;
+            }
+            if best_score.is_none_or(|b| s > b) {
+                best_score = Some(s);
+            }
+        }
+        let Some(score) = best_score.filter(|s| *s >= 0.4) else {
+            continue;
+        };
+        let hit = Hit {
+            listed: l,
+            score,
+            made_here,
+            same_mount,
+            on_mount,
+        };
+        if off_mount {
+            off_mount_hits.push(hit);
+        } else {
+            on_mount_hits.push(hit);
+        }
+    }
+
+    let pick_from = |mut hits: Vec<Hit>| -> Option<(Listed, Arc<Lcp>, f32)> {
+        hits.sort_by(|a, b| {
+            let score_ord = if (a.score - b.score).abs() < 1e-4 {
+                std::cmp::Ordering::Equal
+            } else {
+                b.score.total_cmp(&a.score)
+            };
+            score_ord
+                .then_with(|| (a.listed.raw != raw).cmp(&(b.listed.raw != raw)))
+                .then_with(|| (!a.made_here).cmp(&(!b.made_here)))
+                .then_with(|| (!a.same_mount).cmp(&(!b.same_mount)))
+                .then_with(|| (a.on_mount != Some(true)).cmp(&(b.on_mount != Some(true))))
+                .then_with(|| a.listed.file.cmp(&b.listed.file))
+        });
+        for hit in hits {
+            let Some(p) = load(&hit.listed.path) else {
+                continue;
+            };
+            if let Some(f) = shot.focal_length {
+                let (lo, hi) = p.focal_range();
+                if f < lo * 0.9 || f > hi * 1.1 {
+                    continue;
+                }
+            }
+            let crop = body
+                .map(|c| c.crop_factor)
+                .or_else(|| p.made_on(make, model).then_some(p.crop_factor));
+            if let Some(crop) = crop {
+                return Some((hit.listed.clone(), p, crop));
+            }
+        }
+        None
+    };
+
+    pick_from(on_mount_hits).or_else(|| pick_from(off_mount_hits))
+}
+
+/// Automatically match a frame to the best Adobe `.lcp` under `dir`,
+/// reading from the held listing when available or refreshing once.
+pub fn auto_match_in(
+    dir: &Path,
+    db: Option<&crate::Database>,
+    identity: (&str, &str, &Shot, bool),
+) -> Option<(Listed, Arc<Lcp>, f32)> {
+    let listing = held_in(dir).unwrap_or_else(|| refresh_in(dir, false));
+    match_listed(&listing.entries, db, identity)
 }
 
 #[cfg(test)]
@@ -1665,7 +1855,13 @@ mod tests {
             let head = header_of(&text).unwrap();
             assert_eq!(
                 head,
-                (whole.lens, whole.make, whole.model, whole.raw),
+                (
+                    whole.lens,
+                    Some("TM 24-70mm".to_string()),
+                    whole.make,
+                    whole.model,
+                    whole.raw
+                ),
                 "{text}"
             );
         }
@@ -1674,7 +1870,7 @@ mod tests {
                 "True</stCamera:CameraRawProfile>",
                 "False</stCamera:CameraRawProfile>"
             ))
-            .map(|h| h.3),
+            .map(|h| h.4),
             Some(false)
         );
         assert_eq!(header_of("<x:xmpmeta/>"), None, "no lens, no row");
@@ -1845,6 +2041,140 @@ mod tests {
         assert_eq!(
             path_in(&dir, "Canon/Lens.LCP"),
             Some(dir.join("Canon").join("Lens.LCP"))
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    fn lcp_with(pretty: &str, lens: &str, focal: f32, raw: bool) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:stCamera="http://ns.adobe.com/photoshop/1.0/camera-profile"
+   xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
+  <rdf:Description rdf:about="">
+   <photoshop:CameraProfiles><rdf:Seq>
+    <rdf:li stCamera:Make="SONY" stCamera:Model="ILCE-7M2"
+      stCamera:CameraRawProfile="{}" stCamera:Lens="{lens}"
+      stCamera:LensPrettyName="{pretty}" stCamera:SensorFormatFactor="1"
+      stCamera:FocalLength="{focal}" stCamera:ApertureValue="4">
+     <stCamera:PerspectiveModel rdf:parseType="Resource" stCamera:FocalLengthX="1"
+       stCamera:RadialDistortParam1="-0.1"/>
+    </rdf:li>
+   </rdf:Seq></photoshop:CameraProfiles>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#,
+            if raw { "True" } else { "False" }
+        )
+    }
+
+    #[test]
+    fn auto_match_finds_adobe_profiles_by_raw_exif_and_rejects_mismatches() {
+        let dir = std::env::temp_dir().join(format!("greycard-lcp-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tamron_raw.lcp"),
+            lcp_with(
+                "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069",
+                "E 50-300mm F4.5-6.3 A069",
+                100.0,
+                true,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tamron_jpeg.lcp"),
+            lcp_with(
+                "TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069",
+                "E 50-300mm F4.5-6.3 A069",
+                100.0,
+                false,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("viltrox1.lcp"),
+            lcp_with("Viltrox AF 35mm F1.8 FE", "Viltrox 35mm F1.8 E", 35.0, true),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sony35.lcp"),
+            lcp_with("Sony FE 35mm F1.8", "FE 35mm F1.8", 35.0, true),
+        )
+        .unwrap();
+        let _ = refresh_in(&dir, true);
+
+        let shot_of = |lens: &str, focal: f32| Shot {
+            lens_model: Some(lens.to_string()),
+            focal_length: Some(focal),
+            ..Default::default()
+        };
+
+        let raw_hit = auto_match_in(
+            &dir,
+            None,
+            (
+                "SONY",
+                "ILCE-7M2",
+                &shot_of("50-300mm F4.5-6.3 Di III VC VXD", 100.0),
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!(raw_hit.0.file, "tamron_raw.lcp");
+
+        let jpg_hit = auto_match_in(
+            &dir,
+            None,
+            (
+                "SONY",
+                "ILCE-7M2",
+                &shot_of("E 50-300mm F4.5-6.3 A069", 100.0),
+                false,
+            ),
+        )
+        .unwrap();
+        assert_eq!(jpg_hit.0.file, "tamron_jpeg.lcp");
+
+        assert!(
+            auto_match_in(
+                &dir,
+                None,
+                (
+                    "SONY",
+                    "ILCE-7M2",
+                    &shot_of("35mm F1.8 II FE EVO", 35.0),
+                    true
+                ),
+            )
+            .is_none()
+        );
+        assert!(
+            auto_match_in(
+                &dir,
+                None,
+                (
+                    "SONY",
+                    "ILCE-7M2",
+                    &shot_of("Viltrox 35mm F1.8 II FE", 35.0),
+                    false
+                ),
+            )
+            .is_none()
+        );
+        assert!(
+            auto_match_in(
+                &dir,
+                None,
+                (
+                    "SONY",
+                    "ILCE-7M2",
+                    &shot_of("50-300mm F4.5-6.3 Di III VC VXD", 400.0),
+                    true,
+                ),
+            )
+            .is_none()
         );
         greycard_core::testing::remove_dir_retry(&dir);
     }

@@ -3129,6 +3129,7 @@ fn opened_raw(generation: u64, model: &str, width: usize, as_shot: (f64, f64)) -
             camera: true,
             smaller_sensor: false,
             carries: greycard_engine::lens::Carries::ALL,
+            source: crate::worker::LensSource::Lensfun,
         },
         lens_options: Vec::new(),
         kind: SourceKind::Raw,

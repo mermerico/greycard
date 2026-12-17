@@ -40,8 +40,9 @@ pub use store::{Progress, Store};
 /// bodies filed under Ricoh), and a Pentax DNG's lens is read from its
 /// maker note, 2026-11-22.
 ///
-/// 4: generation and distinct-line mismatches are rejected, and glued
-/// `DiII`/`DiIII` tokens are split, 2026-12-13.
+/// 4: generation and distinct-line mismatches are rejected, glued
+/// `DiII`/`DiIII` tokens are split, and automatic lookup falls back
+/// to Adobe `.lcp` profiles when lensfun has no match, 2026-12-13.
 pub const MATCHING: u32 = 4;
 
 use db::{DistortionModel, Lens as DbLens};
