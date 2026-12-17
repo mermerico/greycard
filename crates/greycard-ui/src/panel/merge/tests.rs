@@ -43,10 +43,13 @@ fn a_merge_that_went_without_the_tier_says_why() {
 /// rating and no state (§724), and its own when one is recorded.
 #[test]
 fn a_frame_merged_unread_starts_as_the_setting_says() {
-    let off = Fresh { lens: false };
+    let off = Fresh {
+        lens: false,
+        ..Fresh::default()
+    };
     let none = Path::new("/nowhere/IMG_0001.CR3");
-    assert!(!edit_on_disk(none, true, off).unwrap().lens.enabled);
-    assert!(!edit_on_disk(none, false, off).unwrap().lens.enabled);
+    assert!(!edit_on_disk(none, true, off.clone()).unwrap().lens.enabled);
+    assert!(!edit_on_disk(none, false, off.clone()).unwrap().lens.enabled);
     assert_eq!(
         edit_on_disk(none, true, Fresh::default()).unwrap(),
         Edit::default()
@@ -58,7 +61,7 @@ fn a_frame_merged_unread_starts_as_the_setting_says() {
     written.meta.rating = 2;
     written.save(&raw).unwrap();
     assert!(
-        !edit_on_disk(&raw, true, off).unwrap().lens.enabled,
+        !edit_on_disk(&raw, true, off.clone()).unwrap().lens.enabled,
         "a rating and no state: the setting's"
     );
     written.line = greycard_edit::Line::of(Edit::default(), 0).unwrap();

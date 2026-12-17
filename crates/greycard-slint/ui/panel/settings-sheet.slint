@@ -30,7 +30,7 @@
 // greycard keeps its files.
 import { Theme } from "../theme.slint";
 import { BindRow, CacheLine, ModelLine } from "../structs.slint";
-import { Toggle, PanelButton, Segmented, ScrollPane, Meter, Heading, Rule, IconChoice, TextField } from "../controls.slint";
+import { Toggle, PanelButton, Segmented, ScrollPane, Meter, Heading, Rule, IconChoice, TextField, EditSlider, Steps } from "../controls.slint";
 
 // The Language row's first choice, in the window's language: the Rust
 // side reads it to build the row's list, which also holds each
@@ -206,6 +206,12 @@ export component SettingsSheet inherits Rectangle {
     /// sidecar already written keeps its own.
     in-out property <bool> lens-on-new;
     callback lens-on-new-changed();
+    /// Global default look options ("None" at index 0, followed by look labels).
+    in property <[string]> default-look-options: ["None"];
+    in-out property <int> default-look-index: 0;
+    in-out property <float> default-look-strength: 1.0;
+    callback default-look-changed();
+    callback default-look-strength-changed();
     in-out property <string> fill-choice;
     in property <[string]> fill-why-not;
     callback fill-chosen(string);
@@ -1215,6 +1221,47 @@ export component SettingsSheet inherits Rectangle {
                                     label: @tr("Lens corrections on new edits");
                                     checked <=> root.lens-on-new;
                                     toggled => { root.lens-on-new-changed(); }
+                                }
+                                VerticalLayout {
+                                    spacing: Theme.space-1;
+                                    HorizontalLayout {
+                                        spacing: Theme.space-2;
+                                        default-look-words := Text {
+                                            accessible-role: none;
+                                            text: @tr("Default look");
+                                            width: max(root.label-w, self.preferred-width);
+                                            color: Theme.text;
+                                            font-size: Theme.font-sm;
+                                            vertical-alignment: center;
+                                        }
+                                        default-look-box := IconChoice {
+                                            width: 180px;
+                                            name: default-look-words.text;
+                                            by-index: true;
+                                            options: root.default-look-options;
+                                            current-index <=> root.default-look-index;
+                                            selected-index(i) => { root.default-look-changed(); }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if root.default-look-index > 0: default-look-strength-slider := EditSlider {
+                                        label: @tr("Strength");
+                                        minimum: 0;
+                                        maximum: 1;
+                                        default: 1;
+                                        step: 0.01;
+                                        steps: Steps.percent;
+                                        value <=> root.default-look-strength;
+                                        scale: 100;
+                                        text: round(root.default-look-strength * 100) + "%";
+                                        changed(v) => { root.default-look-strength-changed(); }
+                                    }
+                                    Text {
+                                        text: @tr("Applied to photos with no saved edits yet.");
+                                        font-size: Theme.font-xs;
+                                        color: Theme.text-muted;
+                                        wrap: word-wrap;
+                                    }
                                 }
                                 VerticalLayout {
                                     spacing: Theme.space-1;

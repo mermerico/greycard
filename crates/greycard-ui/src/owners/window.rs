@@ -23,6 +23,12 @@ pub(crate) struct Window {
     /// `settings.lens_on_new`, as the Settings sheet's switch flips
     /// it. A sidecar already written keeps its own.
     pub(crate) lens_on_new: bool,
+    /// Global default look and strength for frames with no recorded edit:
+    /// `settings.default_look` and `settings.default_look_strength`.
+    pub(crate) default_look: greycard_edit::look::LookLut,
+    /// Canonical look keys backing Settings' `default-look-options` dropdown
+    /// (index 0 is empty string for None).
+    pub(crate) default_look_keys: Vec<String>,
     /// The author and copyright every export carries, over the
     /// camera's: `settings.author` and `settings.copyright`, as the
     /// Settings sheet's fields last took them. Empty for none.
@@ -62,6 +68,7 @@ impl Window {
     pub(crate) fn fresh(&self) -> greycard_edit_io::on_disk::Fresh {
         greycard_edit_io::on_disk::Fresh {
             lens: self.lens_on_new,
+            look: self.default_look.clone(),
         }
     }
 }

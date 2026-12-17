@@ -247,7 +247,8 @@ pub fn from_row(path: &Path, row: &RowMeta, write_sidecars: bool, fresh: Fresh) 
     // The start as the row knows it, its capture's lift and all: a
     // listing opens no raw.
     let lift = Lift::Known(row.start.unwrap_or_default());
-    let default = || greycard_edit_io::on_disk::fresh_sidecar_lifted(path, fresh, lift).line;
+    let default =
+        || greycard_edit_io::on_disk::fresh_sidecar_lifted(path, fresh.clone(), lift).line;
     Held {
         sidecar: Sidecar {
             line: default(),

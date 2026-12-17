@@ -266,75 +266,118 @@ pub fn camera_stars_on_new(f: &Path, sidecar: &mut Sidecar) {
 /// schema's default. A picture that is not a raw starts from its own
 /// default whatever this says, and a sidecar already written keeps
 /// what it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Fresh {
     /// The lens section on: the profile's corrections and the rest of
     /// the section as the default has them. Off, the section's switch
     /// is off and nothing else of it changes.
     pub lens: bool,
+    /// The look a frame with no recorded edit starts with (none at 100% by
+    /// default). Applies to both raws and non-raw pictures without a
+    /// recorded edit; a sidecar with a recorded edit keeps its own.
+    pub look: greycard_edit::look::LookLut,
 }
 
 impl Default for Fresh {
     fn default() -> Self {
-        Fresh { lens: true }
+        Fresh {
+            lens: true,
+            look: greycard_edit::look::LookLut::default(),
+        }
     }
 }
 
 /// The sidecar of a frame nothing has been written for: a raw's
 /// default, its lens section as `fresh` says, and for a picture that
-/// is not a raw its own ([`Edit::for_picture`]).
+/// is not a raw its own ([`Edit::for_picture`]), both starting with
+/// `fresh.look`.
 pub fn fresh_sidecar(f: &Path, fresh: Fresh) -> Sidecar {
-    // Known as the frame's start, so a save that finds a sidecar some
-    // other writer made meanwhile takes it rather than joining a default
-    // edit over it (`Sidecar::save_checked`). There are three starts,
-    // each made and remembered once: a folder's open holds thousands,
-    // and remembering one prints it.
-    static STARTS: std::sync::OnceLock<[Sidecar; 3]> = std::sync::OnceLock::new();
-    let starts = STARTS.get_or_init(|| {
-        let of = |edit: Edit| Sidecar::starting_at(&edit);
-        [
-            of(Edit::for_picture()),
-            Sidecar::default(),
-            of(Edit::raw_without_lens()),
-        ]
-        .map(|mut s| {
-            s.remember_fresh();
-            s
-        })
-    });
-    let start = if greycard_core::picture::is_picture_path(f) {
-        0
+    let picture = greycard_core::picture::is_picture_path(f);
+    if fresh.look == greycard_edit::look::LookLut::default() {
+        // Known as the frame's start, so a save that finds a sidecar some
+        // other writer made meanwhile takes it rather than joining a default
+        // edit over it (`Sidecar::save_checked`). There are three starts,
+        // each made and remembered once: a folder's open holds thousands,
+        // and remembering one prints it.
+        static STARTS: std::sync::OnceLock<[Sidecar; 3]> = std::sync::OnceLock::new();
+        let starts = STARTS.get_or_init(|| {
+            let of = |edit: Edit| Sidecar::starting_at(&edit);
+            [
+                of(Edit::for_picture()),
+                Sidecar::default(),
+                of(Edit::raw_without_lens()),
+            ]
+            .map(|mut s| {
+                s.remember_fresh();
+                s
+            })
+        });
+        let start = if picture {
+            0
+        } else if fresh.lens {
+            1
+        } else {
+            2
+        };
+        return starts[start].clone();
+    }
+    type CustomCache = [Option<(Fresh, Sidecar)>; 2];
+    static CUSTOM: std::sync::OnceLock<std::sync::Mutex<CustomCache>> = std::sync::OnceLock::new();
+    let slot = usize::from(!picture);
+    let cache = CUSTOM.get_or_init(|| std::sync::Mutex::new([None, None]));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_fresh, cached_sidecar)) = &guard[slot]
+        && *cached_fresh == fresh
+    {
+        return cached_sidecar.clone();
+    }
+    let mut edit = if picture {
+        Edit::for_picture()
     } else if fresh.lens {
-        1
+        Edit::default()
     } else {
-        2
+        Edit::raw_without_lens()
     };
-    starts[start].clone()
+    edit.look_lut = fresh.look.clone();
+    let mut sidecar = Sidecar::starting_at(&edit);
+    sidecar.remember_fresh();
+    if let Ok(mut guard) = cache.lock() {
+        guard[slot] = Some((fresh, sidecar.clone()));
+    }
+    sidecar
 }
 
-/// Raw `f`'s sidecar, held since it was read, brought to what `fresh`
+/// Frame `f`'s sidecar, held since it was read, brought to what `fresh`
 /// says now: each line nobody developed (§724) restarted as
 /// [`fresh_sidecar`] would start it (its seed and lift kept), and the
-/// start a line read later takes. A line with a recorded state, and a
-/// picture that is not a raw, are left as they are. Nothing is recorded,
-/// so nothing is written and the frame stays untouched. True when a
-/// line's start changed.
+/// start a line read later takes. A line with a recorded state is left
+/// as it is; for pictures that are not raws, only `fresh.look` is
+/// applied (`fresh.lens` applies only to raws). Nothing is recorded, so
+/// nothing is written and the frame stays untouched. True when a line's
+/// start changed.
 pub fn follow_fresh(f: &Path, sidecar: &mut Sidecar, fresh: Fresh) -> bool {
-    if greycard_core::picture::is_picture_path(f) {
-        return false;
-    }
-    let lens = |e: &mut Edit| e.lens.enabled = fresh.lens;
-    lens(&mut sidecar.start);
+    let picture = greycard_core::picture::is_picture_path(f);
+    let apply = |e: &mut Edit| {
+        if !picture {
+            e.lens.enabled = fresh.lens;
+        }
+        e.look_lut = fresh.look.clone();
+    };
+    apply(&mut sidecar.start);
     // Asked of every frame a list holds: what already follows costs a
     // look, not a copy.
-    let follows = |l: &Line| l.recorded() || l.current().lens.enabled == fresh.lens;
+    let follows = |l: &Line| {
+        l.recorded()
+            || ((picture || l.current().lens.enabled == fresh.lens)
+                && l.current().look_lut == fresh.look)
+    };
     if sidecar.lines().all(follows) {
         return false;
     }
     let mut changed = false;
     for line in sidecar.lines_mut() {
         if !follows(line) {
-            changed |= line.restart(lens);
+            changed |= line.restart(apply);
         }
     }
     changed
@@ -480,7 +523,7 @@ fn load(
 ) -> (Sidecar, Option<Trouble>) {
     let mut trouble = None;
     // A picture that is not a raw starts from its own default.
-    let fresh = || fresh_sidecar(f, fresh);
+    let fresh = || fresh_sidecar(f, fresh.clone());
     // A line nobody developed holds no state (§724): its start is the
     // frame's, by the settings.
     let mut sidecar = match Sidecar::load(f, fresh().line.current()) {
@@ -702,11 +745,14 @@ pub fn never_developed(sidecar: &Sidecar) -> bool {
 /// lens section off is how a fresh edit starts with lens corrections
 /// off for new edits.
 pub fn line_never_developed(line: &Line) -> bool {
-    // No state recorded (§724), and its start not seeded yet.
-    !line.recorded()
-        && Edit::raw_defaults()
-            .iter()
-            .any(|d| line.current().develops_as(d))
+    // No state recorded (§724), and its start not seeded yet (ignoring any
+    // global default look from `Fresh`).
+    if line.recorded() {
+        return false;
+    }
+    let mut current = line.current().clone();
+    current.look_lut = Default::default();
+    Edit::raw_defaults().iter().any(|d| current.develops_as(d))
 }
 
 /// A sidecar read with no window holding the frame (`Sidecar::from_json`,
@@ -813,15 +859,18 @@ mod tests {
     #[test]
     fn a_fresh_raw_edit_takes_its_lens_section_from_the_setting() {
         let raw = Path::new("/nowhere/IMG_0001.CR3");
-        let off = Fresh { lens: false };
+        let off = Fresh {
+            lens: false,
+            ..Fresh::default()
+        };
         assert_eq!(fresh_sidecar(raw, Fresh::default()), Sidecar::default());
-        let without = fresh_sidecar(raw, off);
+        let without = fresh_sidecar(raw, off.clone());
         assert!(!without.line.current().lens.enabled);
         let mut back = without.line.current().clone();
         back.lens.enabled = true;
         assert_eq!(back, Edit::default(), "only the switch moves");
         assert!(never_developed(&without));
-        let (read, _) = load_sidecar_said(raw, None, off, frame_shape, Lift::Read);
+        let (read, _) = load_sidecar_said(raw, None, off.clone(), frame_shape, Lift::Read);
         assert_eq!(read, without);
         let picture = Path::new("/nowhere/IMG_0001.JPG");
         assert_eq!(
@@ -836,7 +885,10 @@ mod tests {
     #[test]
     fn a_held_start_follows_the_setting_and_a_recorded_line_does_not() {
         let raw = Path::new("/nowhere/IMG_0003.CR3");
-        let off = Fresh { lens: false };
+        let off = Fresh {
+            lens: false,
+            ..Fresh::default()
+        };
         let mut held = fresh_sidecar_lifted(
             raw,
             Fresh::default(),
@@ -844,13 +896,16 @@ mod tests {
         );
         held.line.seed(|e| e.noise.learned_strength = 0.25);
         let seeded = held.line.current().clone();
-        assert!(follow_fresh(raw, &mut held, off));
+        assert!(follow_fresh(raw, &mut held, off.clone()));
         assert!(!held.line.recorded());
         assert!(!held.start.lens.enabled);
         let mut want = seeded.clone();
         want.lens.enabled = false;
         assert_eq!(held.line.current(), &want, "only the switch moves");
-        assert!(!follow_fresh(raw, &mut held, off), "nothing more to do");
+        assert!(
+            !follow_fresh(raw, &mut held, off.clone()),
+            "nothing more to do"
+        );
         assert!(follow_fresh(raw, &mut held, Fresh::default()));
         assert_eq!(held.line.current(), &seeded, "and back");
 
@@ -859,7 +914,7 @@ mod tests {
         brighter.light.exposure = 0.5;
         recorded.record(brighter);
         assert!(recorded.line.recorded());
-        assert!(!follow_fresh(raw, &mut recorded, off));
+        assert!(!follow_fresh(raw, &mut recorded, off.clone()));
         assert!(recorded.line.current().lens.enabled, "its own");
 
         let picture = Path::new("/nowhere/IMG_0003.JPG");
@@ -877,16 +932,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("greycard-fresh-lens-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let raw = dir.join("IMG_0002.CR3");
-        let off = Fresh { lens: false };
-        let (missing, trouble) =
-            load_sidecar_said(&raw, Some(Placement::Beside), off, frame_shape, Lift::Read);
+        let off = Fresh {
+            lens: false,
+            ..Fresh::default()
+        };
+        let (missing, trouble) = load_sidecar_said(
+            &raw,
+            Some(Placement::Beside),
+            off.clone(),
+            frame_shape,
+            Lift::Read,
+        );
         assert_eq!(trouble, Some(Trouble::Missing));
         assert!(!missing.line.current().lens.enabled);
         let mut written = Sidecar::default();
         written.meta.rating = 3;
         written.save(&raw).unwrap();
-        let (read, trouble) =
-            load_sidecar_said(&raw, Some(Placement::Beside), off, frame_shape, Lift::Read);
+        let (read, trouble) = load_sidecar_said(
+            &raw,
+            Some(Placement::Beside),
+            off.clone(),
+            frame_shape,
+            Lift::Read,
+        );
         assert_eq!(trouble, None);
         assert!(!read.line.recorded());
         assert!(
@@ -898,8 +966,13 @@ mod tests {
         brighter.light.exposure = 0.5;
         written.record(brighter);
         written.save(&raw).unwrap();
-        let (read, _) =
-            load_sidecar_said(&raw, Some(Placement::Beside), off, frame_shape, Lift::Read);
+        let (read, _) = load_sidecar_said(
+            &raw,
+            Some(Placement::Beside),
+            off.clone(),
+            frame_shape,
+            Lift::Read,
+        );
         assert!(read.line.current().lens.enabled, "the file's own");
         let (read, _) = read_sidecar_fresh(&raw, off, frame_shape, Lift::Read);
         assert!(read.line.current().lens.enabled);
@@ -1380,5 +1453,49 @@ mod tests {
                 .is_empty()
         );
         greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn fresh_look_applies_to_unedited_raws_and_pictures_and_follows_changes() {
+        use greycard_edit::look::{LookLut, LutChoice};
+        let look = LookLut {
+            lut: LutChoice::Named("Film/Portra".into()),
+            strength: 0.65,
+        };
+        let custom = Fresh {
+            lens: false,
+            look: look.clone(),
+        };
+        let raw = Path::new("/nowhere/IMG_0010.CR3");
+        let pic = Path::new("/nowhere/IMG_0010.JPG");
+
+        let s_raw = fresh_sidecar(raw, custom.clone());
+        assert_eq!(s_raw.line.current().look_lut, look);
+        assert!(!s_raw.line.current().lens.enabled);
+        assert!(never_developed(&s_raw));
+
+        let s_pic = fresh_sidecar(pic, custom.clone());
+        assert_eq!(s_pic.line.current().look_lut, look);
+        assert!(s_pic.line.current().lens.enabled == Edit::for_picture().lens.enabled);
+        assert!(!s_pic.line.recorded());
+
+        let mut held_raw = fresh_sidecar(raw, Fresh::default());
+        let mut held_pic = fresh_sidecar(pic, Fresh::default());
+        assert!(follow_fresh(raw, &mut held_raw, custom.clone()));
+        assert!(!follow_fresh(raw, &mut held_raw, custom.clone()));
+        assert_eq!(held_raw.line.current().look_lut, look);
+        assert!(!held_raw.line.recorded());
+
+        assert!(follow_fresh(pic, &mut held_pic, custom.clone()));
+        assert!(!follow_fresh(pic, &mut held_pic, custom.clone()));
+        assert_eq!(held_pic.line.current().look_lut, look);
+        assert!(!held_pic.line.recorded());
+
+        let mut rec_pic = fresh_sidecar(pic, Fresh::default());
+        let mut edited = Edit::for_picture();
+        edited.light.exposure = 0.4;
+        rec_pic.record(edited);
+        assert!(!follow_fresh(pic, &mut rec_pic, custom));
+        assert_eq!(rec_pic.line.current().look_lut, LookLut::default());
     }
 }

@@ -192,6 +192,13 @@ export component LookSection inherits Section {
     in-out property <bool> collapsed-look;
     in-out property <string> look-name;
     in-out property <float> look-strength;
+    in property <string> default-look-name: "none";
+    in property <float> default-look-strength: 1.0;
+    callback look-set-default();
+    callback look-clear-default();
+    property <bool> chosen-is-default: root.look-name != "none"
+        && root.look-name == root.default-look-name
+        && abs(root.look-strength - root.default-look-strength) < 0.005;
     /// The list: None, then the looks grouped by the body they were
     /// fitted for, the open frame's first, then the general looks.
     in property <[LookRow]> look-rows;
@@ -359,6 +366,34 @@ export component LookSection inherits Section {
         scale: 100;
         text: round(root.look-strength * 100) + "%";
         changed(v) => { root.view-changed(); }
+    }
+    if root.look-name != "none" || root.default-look-name != "none": HorizontalLayout {
+        spacing: Theme.space-2;
+        if root.look-name != "none" && root.chosen-is-default: Text {
+            text: @tr("Default for new edits");
+            color: Theme.text-secondary;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.look-name != "none" && !root.chosen-is-default: Rectangle { horizontal-stretch: 1; }
+        if root.look-name != "none" && !root.chosen-is-default: set-default-look-button := PanelButton {
+            text: @tr("Set as default");
+            clicked => { root.look-set-default(); }
+        }
+        if root.look-name == "none" && root.default-look-name != "none": Text {
+            text: @tr("Default: {} ({}%)", root.default-look-name, round(root.default-look-strength * 100));
+            color: Theme.text-muted;
+            font-size: Theme.font-xs;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.chosen-is-default || (root.look-name == "none" && root.default-look-name != "none"): clear-default-look-button := PanelButton {
+            text: @tr("Clear default");
+            clicked => { root.look-clear-default(); }
+        }
     }
     if root.look-warning != "": Text {
         text: root.look-warning;

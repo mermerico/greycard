@@ -1058,7 +1058,13 @@ fn save_window_copy(st: &mut State, i: usize, done: &mut Rewritten) {
 /// The edits the window keeps outside the sidecars: the settings
 /// clipboard, the hovered and held states, the command line's
 /// override, the export queue, and the presets in the store.
-fn rename_elsewhere(st: &mut State, app: &App, old: &str, new: &str, done: &mut Rewritten) {
+pub(crate) fn rename_elsewhere(
+    st: &mut State,
+    app: &App,
+    old: &str,
+    new: &str,
+    done: &mut Rewritten,
+) {
     if let Some(c) = &mut st.sheets.clipboard {
         c.edit.look_lut.rename(old, new);
     }
@@ -1079,6 +1085,20 @@ fn rename_elsewhere(st: &mut State, app: &App, old: &str, new: &str, done: &mut 
     }
     if queued {
         crate::panel::export_queue::keep(st);
+    }
+    if st.window.default_look.rename(old, new) {
+        let default_name = if st.window.default_look.lut.is_none() {
+            String::new()
+        } else {
+            st.window.default_look.lut.name().to_string()
+        };
+        let strength = st.window.default_look.strength;
+        crate::panel::prefs::keep(st, |s| {
+            s.shared.default_look = default_name;
+            s.shared.default_look_strength = strength;
+        });
+        crate::rows::follow_fresh(st);
+        crate::panel::prefs::show_default_look(st, app);
     }
     if let Some(store) = st.develop.preset_store.clone() {
         for mut entry in store.list() {
@@ -1416,6 +1436,7 @@ fn settle(st: &mut State, app: &App) {
         st.develop.looks = list_in(store());
         st.develop.look_for = None;
         show_looks(st, &st.develop.edit.look_lut, app);
+        crate::panel::prefs::show_default_look(st, app);
         crate::edited::looks_moved(st);
         show_history(st, app);
         app.set_look_rename_working(false);

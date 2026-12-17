@@ -2770,6 +2770,12 @@ fn the_settings_sheet_holds_the_focus() {
         crate::testing::settle(&app);
         walk_holds(&app, &state, |a| a.get_settings_open(), None, back, 80);
         press(&app, Key::Escape);
+        if app.get_settings_open() {
+            // An arrow during the walk can open a dropdown list (such as
+            // Default look); the first Escape closes it and the second closes
+            // the sheet.
+            press(&app, Key::Escape);
+        }
         assert!(!app.get_settings_open());
         slint::platform::update_timers_and_animations();
         press(&app, "g");

@@ -407,19 +407,14 @@ pub(crate) fn actual_pixels_changed(st: &State, app: &App) {
     );
 }
 
-/// A raw's new edit with the lens section on or off: kept as flipped,
-/// and taken at once by every frame held that nobody has developed
-/// (issue 327), the one on screen included, which the panel then shows
-/// and develops; a frame with a recorded edit keeps its own.
-pub(crate) fn lens_on_new_changed(st: &mut State, app: &App) {
-    let on = app.get_lens_on_new();
-    st.window.lens_on_new = on;
-    keep(st, |s| s.shared.lens_on_new = on);
+/// Flush any unsaved panel edit on the open frame, then bring every unedited
+/// frame held in memory up to [`Window::fresh`].
+fn follow_fresh_live(st: &mut State, app: &App) -> usize {
     // A change on the panel not yet at rest is the frame's develop: kept
     // first, as leaving the frame keeps it, so the frame keeps its own;
     // its save, waiting on the panel to rest, is done with, or it would
     // read the panel before the panel shows the frame's new start.
-    if st.current.is_some() && st.culling.cull.is_none() {
+    if st.current.is_some() && st.culling.cull.is_none() && st.develop.save_timer.running() {
         st.develop.save_timer.stop();
         let edit = crate::panel::edit::read_edit(app, &st.develop.edit, st.develop.target);
         // As the waiting save would have: a move over a stand-in is not
@@ -436,11 +431,6 @@ pub(crate) fn lens_on_new_changed(st: &mut State, app: &App) {
     // A neighbor read first, or made, under the switch as it was is
     // sent again as its open would now send it.
     crate::panel::browser::neighbors_moved(st);
-    tracing::info!(
-        "lens corrections on new edits: {}; {} frame(s) held follow",
-        if on { "on" } else { "off" },
-        followed.len()
-    );
     if let Some(c) = st.current
         && st.file_at(c).is_some_and(|f| followed.contains(&f))
         && crate::rows::panel_is_frames(st, c)
@@ -448,6 +438,100 @@ pub(crate) fn lens_on_new_changed(st: &mut State, app: &App) {
     {
         crate::panel::history::show_settled_later(app);
     }
+    followed.len()
+}
+
+/// Sync the default look dropdown, index, and LookSection default state to `app`.
+pub(crate) fn show_default_look(st: &mut State, app: &App) {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &st.develop.looks {
+        if seen.insert(entry.name.clone()) {
+            entries.push((entry.name.clone(), entry.label().to_string()));
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.1.to_lowercase()
+            .cmp(&b.1.to_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut keys = Vec::with_capacity(entries.len() + 2);
+    let mut labels: Vec<slint::SharedString> = Vec::with_capacity(entries.len() + 2);
+    keys.push(String::new());
+    labels.push(tr!("None").into());
+    for (name, label) in entries {
+        keys.push(name);
+        labels.push(label.into());
+    }
+
+    let active_name = match &st.window.default_look.lut {
+        greycard_edit::look::LutChoice::None => "",
+        greycard_edit::look::LutChoice::Named(name) => name.as_str(),
+    };
+    let index = if active_name.is_empty() {
+        0
+    } else if let Some(pos) = keys.iter().position(|k| k == active_name) {
+        pos
+    } else {
+        let label = tr!("{name} (missing)", name = active_name);
+        keys.push(active_name.to_string());
+        labels.push(label.into());
+        keys.len() - 1
+    };
+
+    st.window.default_look_keys = keys;
+    app.set_default_look_options(slint::ModelRc::new(slint::VecModel::from(labels)));
+    app.set_default_look_index(index as i32);
+    app.set_default_look_name(st.window.default_look.lut.name().into());
+    app.set_default_look_strength(st.window.default_look.strength);
+}
+
+/// Set and persist the global default look for unedited photos, and update
+/// all unrecorded frames held in memory immediately.
+pub(crate) fn set_default_look(st: &mut State, app: &App, mut look: greycard_edit::look::LookLut) {
+    if look.lut.is_none() {
+        look = greycard_edit::look::LookLut::default();
+    } else {
+        look.strength = look.strength.clamp(0.0, 1.0);
+    }
+    if st.window.default_look == look {
+        show_default_look(st, app);
+        return;
+    }
+    st.window.default_look = look.clone();
+    keep(st, |s| {
+        s.shared.default_look = if look.lut.is_none() {
+            String::new()
+        } else {
+            look.lut.name().to_string()
+        };
+        s.shared.default_look_strength = look.strength;
+    });
+    let count = follow_fresh_live(st, app);
+    show_default_look(st, app);
+    tracing::info!(
+        "default look on new edits: {} ({:.0}%); {} frame(s) held follow",
+        look.lut.name(),
+        look.strength * 100.0,
+        count
+    );
+}
+
+/// A raw's new edit with the lens section on or off: kept as flipped,
+/// and taken at once by every frame held that nobody has developed
+/// (issue 327), the one on screen included, which the panel then shows
+/// and develops; a frame with a recorded edit keeps its own.
+pub(crate) fn lens_on_new_changed(st: &mut State, app: &App) {
+    let on = app.get_lens_on_new();
+    st.window.lens_on_new = on;
+    keep(st, |s| s.shared.lens_on_new = on);
+    let followed = follow_fresh_live(st, app);
+    tracing::info!(
+        "lens corrections on new edits: {}; {} frame(s) held follow",
+        if on { "on" } else { "off" },
+        followed
+    );
 }
 
 /// The settings' cap in megabytes as bytes, a number too large for
@@ -1088,7 +1172,11 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             let mb = thumb_cap_mb(&worker);
             app.set_thumb_cache_cap(mb.to_string().into());
             app.set_preview_cache_cap(preview_cap_mb(&worker).to_string().into());
-            let st = state.borrow();
+            let mut st = state.borrow_mut();
+            #[cfg(not(test))]
+            {
+                st.develop.looks = greycard_edit_io::looks::list();
+            }
             show_network_poll(&st, &app);
             show_grid_cell(&app);
             app.set_sidecar_placement(placement_name(st.window.placement).into());
@@ -1096,6 +1184,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             app.set_jpegs_apart(st.views.jpegs_apart);
             app.set_crop_start(st.develop.crop_start.name().into());
             app.set_lens_on_new(st.window.lens_on_new);
+            show_default_look(&mut st, &app);
             app.set_settings_author(st.window.author.as_str().into());
             app.set_settings_copyright(st.window.copyright.as_str().into());
             crate::panel::retouch::show_patches(&st, &st.develop.edit, &app);
@@ -1260,6 +1349,97 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             if let Some(app) = app_weak.upgrade() {
                 lens_on_new_changed(&mut state.borrow_mut(), &app);
             }
+        });
+    }
+    // Global default look + strength for unedited frames: configurable from
+    // Settings (Editing -> NEW EDITS) and directly from the Look panel.
+    {
+        let (state, app_weak) = (state.clone(), app.as_weak());
+        app.on_default_look_changed(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let mut st = state.borrow_mut();
+            let idx = app.get_default_look_index();
+            let key = usize::try_from(idx)
+                .ok()
+                .and_then(|i| st.window.default_look_keys.get(i))
+                .cloned()
+                .unwrap_or_default();
+            let lut = greycard_edit::look::LutChoice::from_name(&key);
+            let strength = if lut.is_none() || st.window.default_look.lut.is_none() {
+                1.0
+            } else {
+                st.window.default_look.strength
+            };
+            set_default_look(
+                &mut st,
+                &app,
+                greycard_edit::look::LookLut { lut, strength },
+            );
+        });
+    }
+    {
+        let (state, app_weak) = (state.clone(), app.as_weak());
+        app.on_default_look_strength_changed(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let mut st = state.borrow_mut();
+            if st.window.default_look.lut.is_none() {
+                return;
+            }
+            let lut = st.window.default_look.lut.clone();
+            let strength = app.get_default_look_strength().clamp(0.0, 1.0);
+            set_default_look(
+                &mut st,
+                &app,
+                greycard_edit::look::LookLut { lut, strength },
+            );
+        });
+    }
+    {
+        let (state, app_weak) = (state.clone(), app.as_weak());
+        app.on_look_set_default(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            let lut = greycard_edit::look::LutChoice::from_name(app.get_look_name().as_str());
+            if lut.is_none() {
+                return;
+            }
+            let strength = app.get_look_strength().clamp(0.0, 1.0);
+            set_default_look(
+                &mut state.borrow_mut(),
+                &app,
+                greycard_edit::look::LookLut {
+                    lut: lut.clone(),
+                    strength,
+                },
+            );
+            let pct = (strength * 100.0).round() as i32;
+            app.set_status(
+                tr!(
+                    "Default look: {name} ({pct}%)",
+                    name = lut.name(),
+                    pct = pct
+                )
+                .into(),
+            );
+        });
+    }
+    {
+        let (state, app_weak) = (state.clone(), app.as_weak());
+        app.on_look_clear_default(move || {
+            let Some(app) = app_weak.upgrade() else {
+                return;
+            };
+            set_default_look(
+                &mut state.borrow_mut(),
+                &app,
+                greycard_edit::look::LookLut::default(),
+            );
+            app.set_status(tr!("Default look cleared").into());
         });
     }
     // The author and copyright every export carries: kept as typed,
