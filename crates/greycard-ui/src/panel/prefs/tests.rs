@@ -161,7 +161,7 @@ fn listed_with_lens_on(
     let fresh = state.borrow().window.fresh();
     let held = files
         .iter()
-        .map(|f| crate::rows::from_disk(f, Some(Placement::Beside), fresh))
+        .map(|f| crate::rows::from_disk(f, Some(Placement::Beside), fresh.clone()))
         .collect();
     crate::panel::browser::open_loaded(&state, &app, &worker, files.clone(), held, false, 0);
     crate::panel::browser::open_row(&mut state.borrow_mut(), &app, &worker, 0, false);
@@ -254,7 +254,7 @@ fn frames_listed_with_the_lens_switch_off_follow_it_on() {
         let fresh = state.borrow().window.fresh();
         let held = files
             .iter()
-            .map(|f| crate::rows::from_disk(f, Some(Placement::Beside), fresh))
+            .map(|f| crate::rows::from_disk(f, Some(Placement::Beside), fresh.clone()))
             .collect();
         crate::panel::browser::open_loaded(&state, &app, &worker, files.clone(), held, false, 0);
     }
@@ -309,7 +309,10 @@ fn a_read_out_across_the_lens_switch_lands_as_it_says_now() {
     let (dir, files, app, state, _worker, _) = listed_with_lens_on("lens-read-out");
     let read_before = greycard_edit_io::on_disk::fresh_sidecar(
         &files[3],
-        greycard_edit_io::on_disk::Fresh { lens: true },
+        greycard_edit_io::on_disk::Fresh {
+            lens: true,
+            ..Default::default()
+        },
     );
     flip_lens_on_new(&app, false);
     let mut st = state.borrow_mut();
@@ -407,13 +410,19 @@ fn a_copy_taken_whole_after_the_flip_starts_as_the_switch_says() {
     let mut st = state.borrow_mut();
     let mut copy = greycard_edit_io::on_disk::fresh_sidecar(
         &files[3],
-        greycard_edit_io::on_disk::Fresh { lens: true },
+        greycard_edit_io::on_disk::Fresh {
+            lens: true,
+            ..Default::default()
+        },
     );
     crate::rows::held_start(&st, 3, &mut copy);
     assert!(!copy.line.current().lens.enabled);
     st.sidecars[3] = greycard_edit_io::on_disk::fresh_sidecar(
         &files[3],
-        greycard_edit_io::on_disk::Fresh { lens: true },
+        greycard_edit_io::on_disk::Fresh {
+            lens: true,
+            ..Default::default()
+        },
     );
     crate::sidecars::taken_from_disk(&mut st, 3);
     assert!(!st.sidecars[3].line.current().lens.enabled);
@@ -2297,4 +2306,194 @@ fn the_panels_arrows_go_quiet_under_the_switch() {
     press(&app, Key::F7);
     flip(&app, false);
     assert!(drawn(&app, false), "off again: the arrow back");
+}
+
+fn look_entry(name: &str) -> greycard_edit::look::Entry {
+    greycard_edit::look::Entry {
+        name: name.into(),
+        variant: None,
+        path: std::path::PathBuf::from(format!("/nowhere/{name}.cube")),
+        title: None,
+        size: 33,
+        kind: greycard_core::lut::Kind::Cube3d,
+        encoding: Default::default(),
+        primaries: Default::default(),
+        comments: Vec::new(),
+    }
+}
+
+#[test]
+fn default_look_and_strength_in_settings_follow_live_and_leave_frames_unedited() {
+    use greycard_edit::look::{LookLut, LutChoice};
+    let dir = scratch("default-look-settings");
+    let raw = dir.join("A.NEF");
+    let recorded_raw = dir.join("B.NEF");
+    let jpg = dir.join("C.JPG");
+    for f in [&raw, &recorded_raw, &jpg] {
+        std::fs::write(f, b"frame").unwrap();
+    }
+    let mut rec = Sidecar::default();
+    let mut edited = greycard_edit::Edit::default();
+    edited.light.exposure = 0.5;
+    rec.record(edited);
+    rec.save_unchecked(&recorded_raw, Placement::Beside)
+        .unwrap();
+
+    let files = vec![raw.clone(), recorded_raw.clone(), jpg.clone()];
+    let app = crate::testing::window(files.len());
+    let (state, worker) = crate::testing::state_for(&app, Vec::new());
+    {
+        let mut st = state.borrow_mut();
+        st.window.write_sidecars = true;
+        st.window.placement = Placement::Beside;
+        st.develop.looks = vec![look_entry("Film/Portra"), look_entry("Mono")];
+    }
+    let fresh = state.borrow().window.fresh();
+    let held = files
+        .iter()
+        .map(|f| crate::rows::from_disk(f, Some(Placement::Beside), fresh.clone()))
+        .collect();
+    crate::panel::browser::open_loaded(&state, &app, &worker, files.clone(), held, false, 0);
+    crate::panel::browser::open_row(&mut state.borrow_mut(), &app, &worker, 0, false);
+    crate::testing::settle(&app);
+
+    app.invoke_settings_asked();
+    let portra_idx = {
+        let st = state.borrow();
+        st.window
+            .default_look_keys
+            .iter()
+            .position(|k| k == "Film/Portra")
+            .unwrap() as i32
+    };
+    app.set_default_look_index(portra_idx);
+    app.invoke_default_look_changed();
+    app.set_default_look_strength(0.65);
+    app.invoke_default_look_strength_changed();
+
+    let want = LookLut {
+        lut: LutChoice::Named("Film/Portra".into()),
+        strength: 0.65,
+    };
+    {
+        let mut st = state.borrow_mut();
+        crate::panel::history::show_settled_pending(&mut st, &app, &worker);
+        assert_eq!(st.window.default_look, want);
+        assert_eq!(st.sidecars[0].current().look_lut, want);
+        assert_eq!(
+            st.sidecars[2].current().look_lut,
+            want,
+            "picture follows too"
+        );
+        assert_eq!(
+            st.sidecars[1].current().look_lut,
+            LookLut::default(),
+            "recorded edit keeps its own look"
+        );
+        assert!(greycard_edit_io::on_disk::never_developed(&st.sidecars[0]));
+        for f in [0, 2] {
+            assert!(!st.sidecars[f].line.recorded());
+            let (edited_mark, _) =
+                greycard_library::develop_marks(&st.sidecars[f], &files[f], None);
+            assert!(!edited_mark, "frame {f} stays unmarked");
+        }
+        assert!(crate::panel::reset::at_original(&st, 0));
+    }
+    assert!(Sidecar::find(&raw).is_none());
+    assert!(Sidecar::find(&jpg).is_none());
+    crate::testing::remove_scratch(state, &dir);
+}
+
+#[test]
+fn look_section_sets_and_clears_default_look_in_sync_with_settings() {
+    use greycard_edit::look::{LookLut, LutChoice};
+    let dir = scratch("default-look-section");
+    let files: Vec<PathBuf> = (0..2).map(|i| dir.join(format!("IMG_{i}.NEF"))).collect();
+    for f in &files {
+        std::fs::write(f, b"raw").unwrap();
+    }
+    let app = crate::testing::window(files.len());
+    let (state, worker) = crate::testing::state_for(&app, files.clone());
+    {
+        let mut st = state.borrow_mut();
+        st.develop.looks = vec![look_entry("Slide"), look_entry("Print")];
+        show_default_look(&mut st, &app);
+    }
+    crate::panel::browser::open_row(&mut state.borrow_mut(), &app, &worker, 0, false);
+    crate::testing::settle(&app);
+
+    app.set_look_name("Slide".into());
+    app.set_look_strength(0.5);
+    app.invoke_look_set_default();
+
+    let want = LookLut {
+        lut: LutChoice::Named("Slide".into()),
+        strength: 0.5,
+    };
+    {
+        let st = state.borrow();
+        assert_eq!(st.window.default_look, want);
+        assert_eq!(st.sidecars[1].current().look_lut, want);
+        assert!(!st.sidecars[1].line.recorded());
+        assert_eq!(app.get_default_look_name(), "Slide");
+        assert!((app.get_default_look_strength() - 0.5).abs() < 1e-5);
+        assert_eq!(
+            st.window.default_look_keys[app.get_default_look_index() as usize],
+            "Slide"
+        );
+    }
+
+    app.invoke_look_clear_default();
+    {
+        let st = state.borrow();
+        assert_eq!(st.window.default_look, LookLut::default());
+        assert_eq!(st.sidecars[1].current().look_lut, LookLut::default());
+        assert_eq!(app.get_default_look_index(), 0);
+        assert_eq!(app.get_default_look_name(), greycard_edit::look::NONE);
+    }
+    crate::testing::remove_scratch(state, &dir);
+}
+
+#[test]
+fn renaming_or_removing_default_look_updates_or_clears_setting() {
+    use greycard_edit::look::{LookLut, LutChoice};
+    let dir = scratch("default-look-rename-remove");
+    let store = dir.join("looks");
+    std::fs::create_dir_all(&store).unwrap();
+    let old_file = store.join("Neon.cube");
+    std::fs::write(&old_file, "LUT_3D_SIZE 2\n").unwrap();
+    let raw = dir.join("IMG_0001.NEF");
+    std::fs::write(&raw, b"raw").unwrap();
+
+    let app = crate::testing::window(1);
+    let (state, _worker) = crate::testing::state_for(&app, vec![raw]);
+    {
+        let mut st = state.borrow_mut();
+        st.develop.looks = crate::panel::look_remove::list_in(Some(store.clone()));
+        set_default_look(
+            &mut st,
+            &app,
+            LookLut {
+                lut: LutChoice::Named("Neon".into()),
+                strength: 0.75,
+            },
+        );
+        crate::panel::look_rename::rename_elsewhere(
+            &mut st,
+            &app,
+            "Neon",
+            "Glow",
+            &mut Default::default(),
+        );
+        assert_eq!(
+            st.window.default_look,
+            LookLut {
+                lut: LutChoice::Named("Glow".into()),
+                strength: 0.75,
+            }
+        );
+        assert_eq!(st.sidecars[0].current().look_lut.lut.name(), "Glow");
+        assert!(!st.sidecars[0].line.recorded());
+    }
+    crate::testing::remove_scratch(state, &dir);
 }

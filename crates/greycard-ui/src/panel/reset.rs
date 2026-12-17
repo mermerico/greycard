@@ -33,8 +33,20 @@ pub(crate) fn original_of(st: &State, c: usize) -> Option<Edit> {
         .file_at(c)
         .and_then(|f| st.from_row.get(f))
         .and_then(|r| r.iso);
+    if !line.recorded() {
+        return Some(line.current().clone());
+    }
     let first = line.state(0)?;
-    if greycard_library::is_default_edit(first, path, iso) {
+    let is_first_default = greycard_library::is_default_edit(first, path, iso) || {
+        let mut stripped = first.clone();
+        if stripped.look_lut == st.window.default_look {
+            stripped.look_lut = Default::default();
+            greycard_library::is_default_edit(&stripped, path, iso)
+        } else {
+            false
+        }
+    };
+    if is_first_default {
         return Some(first.clone());
     }
     if greycard_core::picture::is_picture_path(path) {

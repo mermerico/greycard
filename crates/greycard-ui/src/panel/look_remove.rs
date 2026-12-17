@@ -582,6 +582,15 @@ pub(crate) fn land(st: &mut State, app: &App, done: Done) {
     greycard_edit_io::looks::forget();
     st.develop.look_for = None;
     show_looks(st, &st.develop.edit.look_lut, app);
+    if matches!(
+        &st.window.default_look.lut,
+        greycard_edit::look::LutChoice::Named(n) if n == &done.name
+    ) && greycard_edit::look::tables_of(&st.develop.looks, &done.name).is_empty()
+    {
+        crate::panel::prefs::set_default_look(st, app, greycard_edit::look::LookLut::default());
+    } else {
+        crate::panel::prefs::show_default_look(st, app);
+    }
     crate::edited::looks_moved(st);
     app.window().request_redraw();
 }
@@ -1228,5 +1237,48 @@ mod tests {
         assert!(app.get_status().contains("no look is chosen"));
         LOOK_STORE.with(|s| *s.borrow_mut() = None);
         crate::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn removing_default_look_clears_setting_and_updates_unedited_frames() {
+        let dir = scratch("clear-default-look");
+        let store = store_of(&dir);
+        LOOK_STORE.with(|s| *s.borrow_mut() = Some(store.clone()));
+        let files = crate::testing::folder(1);
+        let app = window(1);
+        let (state, _worker) = state_for(&app, files);
+        {
+            let mut st = state.borrow_mut();
+            st.develop.looks = list_in(Some(store.clone()));
+            crate::panel::prefs::set_default_look(
+                &mut st,
+                &app,
+                look::LookLut {
+                    lut: look::LutChoice::Named("Neon".into()),
+                    strength: 0.7,
+                },
+            );
+            for f in files_of(&st.develop.looks, "Neon", &store) {
+                std::fs::remove_file(f).unwrap();
+            }
+            land(
+                &mut st,
+                &app,
+                Done {
+                    name: "Neon".into(),
+                    how: How::Trash,
+                    total: 2,
+                    gone: 2,
+                    deleted: Deleted::default(),
+                    panicked: None,
+                },
+            );
+            assert_eq!(st.window.default_look, look::LookLut::default());
+            assert_eq!(st.sidecars[0].current().look_lut, look::LookLut::default());
+            assert!(!st.sidecars[0].line.recorded());
+            assert_eq!(app.get_default_look_index(), 0);
+        }
+        LOOK_STORE.with(|s| *s.borrow_mut() = None);
+        crate::testing::remove_scratch(state, &dir);
     }
 }

@@ -164,7 +164,7 @@ pub struct Neighbor {
 /// What the worker needs to read a neighbor's edit from its sidecar:
 /// which line of it the strip's cell is, a version's id or none for the
 /// file's own.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ReadFirst {
     pub version: Option<Arc<str>>,
     /// What a raw's line nobody developed starts with, as the window's
@@ -601,7 +601,7 @@ pub(super) fn read_first(n: &Neighbor, peeks: &mut Peeks, asked: &dyn Fn() -> bo
     touched();
     let (sidecar, trouble) = greycard_edit_io::on_disk::peek_sidecar(
         &n.path,
-        first.fresh,
+        first.fresh.clone(),
         greycard_edit_io::on_disk::Lift::Read,
     );
     let why = match trouble {

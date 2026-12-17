@@ -1093,7 +1093,7 @@ impl Edited {
             .lock()
             .expect("developed tiles")
             .get(frame)
-            .copied()
+            .cloned()
     }
 
     /// What `frame` shows where it is shown developed whether or not it

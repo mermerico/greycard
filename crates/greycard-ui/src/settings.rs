@@ -1612,6 +1612,8 @@ mod tests {
                 sidecars_in_folder: true,
                 jpegs_apart: true,
                 lens_on_new: false,
+                default_look: String::new(),
+                default_look_strength: 1.0,
                 last_file: "/home/x/Pictures/IMG_0001.CR3".into(),
                 author: "Zoë Ångström".into(),
                 copyright: "© 2026 Zoë Ångström".into(),

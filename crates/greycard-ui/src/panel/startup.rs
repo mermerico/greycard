@@ -871,6 +871,7 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         st.window.xmp_sidecars = xmp_sidecars;
         st.window.placement = placement;
         st.window.lens_on_new = remembered.shared.lens_on_new;
+        st.window.default_look = remembered.shared.default_look_lut();
         st.window.author = remembered.shared.author.clone();
         st.window.copyright = remembered.shared.copyright.clone();
         // The fields as the file has them, so a close of the sheet
@@ -922,6 +923,7 @@ pub(crate) fn main() -> Result<std::process::ExitCode> {
         crate::panel::crop::take_settings(&mut st, &remembered);
         st.develop.fill_choice =
             greycard_edit::retouch::FillChoice::from_name(&remembered.fill_choice);
+        crate::panel::prefs::show_default_look(&mut st, &app);
         st
     }));
     app.set_compare_tiles(ModelRc::from(state.borrow().culling.compare_tiles.clone()));
@@ -2775,6 +2777,8 @@ fn merged(
                 sidecars_in_folder,
                 jpegs_apart,
                 lens_on_new,
+                default_look,
+                default_look_strength,
                 author,
                 copyright,
                 models_folder,
@@ -2883,6 +2887,8 @@ fn merged(
     settings.shared.sidecars_in_folder = sidecars_in_folder;
     settings.shared.jpegs_apart = jpegs_apart;
     settings.shared.lens_on_new = lens_on_new;
+    settings.shared.default_look = default_look;
+    settings.shared.default_look_strength = default_look_strength;
     settings.shared.author = author;
     settings.shared.copyright = copyright;
     settings.shared.models_folder = models_folder;
@@ -3169,6 +3175,8 @@ pub(crate) fn remember(app: &App) -> settings::Settings {
             jpegs_apart: false,
             // As the Settings sheet's switch is flipped.
             lens_on_new: true,
+            default_look: String::new(),
+            default_look_strength: 1.0,
             last_file: String::new(),
             // Kept as the sheet's fields take them: the caller keeps
             // the file's.

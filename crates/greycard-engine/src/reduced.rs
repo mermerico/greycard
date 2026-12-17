@@ -1254,7 +1254,7 @@ impl Reducer {
         // view's edit. A held tile is any held frame.
         let tile = edited.tile_fresh(frame).filter(|_| !edited.holds(frame));
         let (mut sidecar, trouble) =
-            crate::edited_pictures::read_line(frame, tile.unwrap_or_default());
+            crate::edited_pictures::read_line(frame, tile.clone().unwrap_or_default());
         // A tile's default starts from no sidecar at all, as its open
         // would; an edited frame's sidecar missing is a read that failed.
         match trouble {
@@ -1876,11 +1876,11 @@ mod tests {
         let reducer = Reducer::new();
         assert!(!reducer.wanted(&edited, &plain).develop, "not a tile");
         let fresh = greycard_edit_io::on_disk::Fresh::default();
-        edited.set_tiles([(plain.clone(), fresh)]);
+        edited.set_tiles([(plain.clone(), fresh.clone())]);
         // What the window's open reads for it.
         let opens = greycard_library::held::from_nothing(
             &path,
-            fresh,
+            fresh.clone(),
             greycard_edit_io::on_disk::Lift::Read,
         )
         .sidecar
@@ -1921,7 +1921,10 @@ mod tests {
         .save(&edited_frame.path)
         .unwrap();
         edited.note(&edited_frame, true, None, None);
-        edited.set_tiles([(plain.clone(), fresh), (edited_frame.clone(), fresh)]);
+        edited.set_tiles([
+            (plain.clone(), fresh.clone()),
+            (edited_frame.clone(), fresh),
+        ]);
         let own = edited.key_of(&edited_frame.path, &bright);
         assert_eq!(edited.shows_tile(&edited_frame), Shows::Edit(own));
         assert_eq!(edited.shows(&edited_frame), Shows::Edit(own));
@@ -1999,13 +2002,22 @@ mod tests {
             .clone()
         };
         for lens in [true, false] {
-            let fresh = greycard_edit_io::on_disk::Fresh { lens };
-            edited.set_tiles([(raw.clone(), fresh)]);
+            let fresh = greycard_edit_io::on_disk::Fresh {
+                lens,
+                ..Default::default()
+            };
+            edited.set_tiles([(raw.clone(), fresh.clone())]);
             let key = edited.key_of(&path, &opens(fresh));
             assert_eq!(edited.shows_tile(&raw), Shows::Edit(key), "lens {lens}");
         }
-        let on = greycard_edit_io::on_disk::Fresh { lens: true };
-        let off = greycard_edit_io::on_disk::Fresh { lens: false };
+        let on = greycard_edit_io::on_disk::Fresh {
+            lens: true,
+            ..Default::default()
+        };
+        let off = greycard_edit_io::on_disk::Fresh {
+            lens: false,
+            ..Default::default()
+        };
         assert_ne!(
             edited.key_of(&path, &opens(on)),
             edited.key_of(&path, &opens(off)),

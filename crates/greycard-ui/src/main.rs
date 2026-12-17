@@ -850,6 +850,8 @@ impl State {
                 xmp_sidecars: false,
                 placement: greycard_edit::Placement::Beside,
                 lens_on_new: true,
+                default_look: greycard_edit::look::LookLut::default(),
+                default_look_keys: vec![String::new()],
                 author: String::new(),
                 copyright: String::new(),
                 deletes_allowed: false,

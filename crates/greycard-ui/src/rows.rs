@@ -396,7 +396,7 @@ pub(crate) fn bring(
                 // The camera's frame as the row has it, for the cut of
                 // the camera's pictures and the keys, with nothing read.
                 note_camera_of_row(path, row);
-                from_row(path, row, sidecars.is_some(), fresh)
+                from_row(path, row, sidecars.is_some(), fresh.clone())
             }
             None => {
                 // No row: the frame's lift read from a RAF's head, for a
@@ -405,7 +405,7 @@ pub(crate) fn bring(
                 let mut held = greycard_library::held::from_disk_knowing(
                     path,
                     sidecars,
-                    fresh,
+                    fresh.clone(),
                     shape,
                     Knows::NOTHING,
                 );
@@ -440,7 +440,7 @@ pub(crate) fn bring_knowing(
             let mut held = greycard_library::held::from_disk_knowing(
                 path,
                 sidecars,
-                fresh,
+                fresh.clone(),
                 shape,
                 ask.knows.clone(),
             );
@@ -1403,6 +1403,7 @@ fn read(st: &mut State, app: &App, id: u64, to_read: Vec<PathBuf>) {
         let progress = st.views.loads.progress.clone();
         let app_weak = app.as_weak();
         let paths = to_read.clone();
+        let fresh_for_thread = fresh.clone();
         let spawned = std::thread::Builder::new()
             .name("greycard sidecars read".into())
             .spawn(move || {
@@ -1413,7 +1414,7 @@ fn read(st: &mut State, app: &App, id: u64, to_read: Vec<PathBuf>) {
                     &to_read,
                     &lifts,
                     write,
-                    fresh,
+                    fresh_for_thread,
                     progress.as_deref().map(|p| &p.read),
                     greycard_edit_io::on_disk::frame_shape,
                 );
@@ -3244,9 +3245,9 @@ mod unreadable {
         let (state, _worker) = state_for(&app, raws.clone());
         let heads = greycard_core::decode::lift_heads_read_under(&dir);
         watch_reads_under(&dir, Duration::ZERO);
-        let fresh = Default::default();
+        let fresh = greycard_edit_io::on_disk::Fresh::default();
         let shape = greycard_edit_io::on_disk::frame_shape;
-        let off = bring(&raws, &rows, None, fresh, None, shape);
+        let off = bring(&raws, &rows, None, fresh.clone(), None, shape);
         let beside = Some(greycard_edit::Placement::Beside);
         let held = bring(&raws, &rows, beside, fresh, None, shape);
         let listed = raws.iter().map(|r| reads_of(r)).sum::<u64>();

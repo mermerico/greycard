@@ -58,6 +58,21 @@ pub struct Shared {
     /// is flipped.
     #[serde(default = "on", deserialize_with = "bool_on_leniently")]
     pub lens_on_new: bool,
+    /// Global default look applied to photos that have no saved edits yet.
+    /// Empty (default) means no look.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "text_leniently"
+    )]
+    pub default_look: String,
+    /// Strength (`0.0..=1.0`) for [`Shared::default_look`]; 1.0 when unset.
+    #[serde(
+        default = "full_strength",
+        skip_serializing_if = "is_full_strength",
+        deserialize_with = "strength_leniently"
+    )]
+    pub default_look_strength: f32,
     /// The absolute path of the last file open, developed and all, so
     /// the next run with no path can jump back to it. Written as soon
     /// as it develops, not waited for the window to close; empty
@@ -100,6 +115,8 @@ impl Default for Shared {
             sidecars_in_folder: false,
             jpegs_apart: false,
             lens_on_new: true,
+            default_look: String::new(),
+            default_look_strength: 1.0,
             last_file: String::new(),
             author: String::new(),
             copyright: String::new(),
@@ -152,11 +169,52 @@ where
     }
 }
 
+fn full_strength() -> f32 {
+    1.0
+}
+
+fn is_full_strength(v: &f32) -> bool {
+    (*v - 1.0).abs() < 1e-6
+}
+
+/// Strength from a file edited by hand: numbers clamp into `0.0..=1.0`; anything
+/// else warns once and falls back to `1.0`.
+fn strength_leniently<'de, D>(d: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => match n.as_f64() {
+            Some(v) if v.is_finite() => Ok((v as f32).clamp(0.0, 1.0)),
+            _ => Ok(1.0),
+        },
+        _ => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("settings: default_look_strength is not a number; 1.0")
+            });
+            Ok(1.0)
+        }
+    }
+}
+
 impl Shared {
+    /// Global default look resolved as a [`greycard_edit::look::LookLut`].
+    pub fn default_look_lut(&self) -> greycard_edit::look::LookLut {
+        let lut = greycard_edit::look::LutChoice::from_name(&self.default_look);
+        let strength = if lut.is_none() {
+            1.0
+        } else {
+            self.default_look_strength.clamp(0.0, 1.0)
+        };
+        greycard_edit::look::LookLut { lut, strength }
+    }
+
     /// What a raw with no sidecar starts with, by these settings.
     pub fn fresh(&self) -> greycard_edit_io::on_disk::Fresh {
         greycard_edit_io::on_disk::Fresh {
             lens: self.lens_on_new,
+            look: self.default_look_lut(),
         }
     }
 
@@ -388,5 +446,50 @@ mod tests {
         let path = path().expect("a configuration directory in the test environment");
         assert!(path.ends_with("greycard/settings.json"), "{path:?}");
         assert!(path.is_absolute());
+    }
+
+    #[test]
+    fn default_look_and_strength_round_trip_and_read_leniently() {
+        use greycard_edit::look::{LookLut, LutChoice};
+        let before = serde_json::to_string_pretty(&Shared::default()).unwrap();
+        assert!(!before.contains("default_look"));
+        assert!(!before.contains("default_look_strength"));
+        assert_eq!(Shared::default().default_look_lut(), LookLut::default());
+
+        let read: Shared = serde_json::from_str(
+            r#"{"default_look": "Film/Portra", "default_look_strength": 0.65}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read.default_look_lut(),
+            LookLut {
+                lut: LutChoice::Named("Film/Portra".into()),
+                strength: 0.65,
+            }
+        );
+        assert_eq!(read.fresh().look, read.default_look_lut());
+        let again: Shared = serde_json::from_str(&serde_json::to_string(&read).unwrap()).unwrap();
+        assert_eq!(again, read);
+
+        let full: Shared =
+            serde_json::from_str(r#"{"default_look": "Mono", "default_look_strength": 1.0}"#)
+                .unwrap();
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(!json.contains("default_look_strength"), "{json}");
+
+        let clamped: Shared = serde_json::from_str(
+            r#"{"default_look": "Mono", "default_look_strength": 2.5, "jpegs_apart": true}"#,
+        )
+        .unwrap();
+        assert_eq!(clamped.default_look_strength, 1.0);
+        assert!(clamped.jpegs_apart);
+
+        let bad: Shared = serde_json::from_str(
+            r#"{"default_look": 123, "default_look_strength": "high", "jpegs_apart": true}"#,
+        )
+        .unwrap();
+        assert_eq!(bad.default_look_lut(), LookLut::default());
+        assert_eq!(bad.default_look_strength, 1.0);
+        assert!(bad.jpegs_apart);
     }
 }

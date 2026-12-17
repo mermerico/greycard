@@ -2349,6 +2349,7 @@ pub(crate) fn install(app: &App, state: &Rc<Shared>, worker: &Rc<Worker>) {
             st.develop.looks = greycard_edit_io::looks::list();
             st.develop.look_for = None;
             show_looks(&st, &st.develop.edit.look_lut, &app);
+            crate::panel::prefs::show_default_look(&mut st, &app);
             // A table put there or replaced by hand is the edits' that
             // name it.
             crate::edited::looks_moved(&mut st);

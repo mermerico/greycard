@@ -96,7 +96,7 @@ pub(crate) fn presets(
         // A raw with no sidecar starts as the editor's setting says.
         let fresh = greycard_engine::settings::Shared::load().fresh();
         for file in files {
-            let mut sidecar = sidecar_for(file, fresh)?;
+            let mut sidecar = sidecar_for(file, fresh.clone())?;
             // A newer build's is read-only (§724): the run fails here,
             // as for one that will not read, in the window's words.
             if let Err(e) = sidecar.writable() {
@@ -301,9 +301,12 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let raw = d.join("IMG_0001.CR3");
         std::fs::write(&raw, b"not a raw").unwrap();
-        let off = Fresh { lens: false };
+        let off = Fresh {
+            lens: false,
+            ..Fresh::default()
+        };
         assert!(
-            !super::sidecar_for(&raw, off)
+            !super::sidecar_for(&raw, off.clone())
                 .unwrap()
                 .current()
                 .lens
@@ -320,7 +323,7 @@ mod tests {
         written.meta.rating = 4;
         written.save(&raw).unwrap();
         // A rating and no state (§724): the setting's start.
-        let rated = super::sidecar_for(&raw, off).unwrap();
+        let rated = super::sidecar_for(&raw, off.clone()).unwrap();
         assert!(!rated.current().lens.enabled);
         assert_eq!(rated.meta.rating, 4);
         written.line = greycard_edit::Line::of(greycard_edit::Edit::default(), 0).unwrap();

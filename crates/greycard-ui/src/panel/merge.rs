@@ -531,7 +531,7 @@ impl Merge {
             let edit_of = |k: usize| match self.edits[k].clone() {
                 Some(edit) => Ok(edit),
                 None if self.waiting[k] => Err(waits_on_shape(&self.files[k])),
-                None => edit_on_disk(&self.files[k], self.write_sidecars, self.fresh),
+                None => edit_on_disk(&self.files[k], self.write_sidecars, self.fresh.clone()),
             };
             let progress = |step: Step| said(step_line(step));
             let (out, headroom_stops, seconds, warnings, merged_edit, learned_skipped) =
