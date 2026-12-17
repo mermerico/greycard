@@ -5055,3 +5055,33 @@ fn a_paste_carries_the_lens_blur_but_its_focus() {
         assert_eq!(laid.focus, None, "{f}: Auto");
     }
 }
+
+/// An indexed raw frame's `probe` reads make, model, and ISO straight from
+/// the library index without reading or mapping the file on disk.
+#[test]
+fn probe_reads_indexed_meta_without_reading_or_mapping_the_raw() {
+    use greycard_library::fixture::write_mosaic_dng_for;
+    let dir = crate::testing::scratch_dir("probe-from-index");
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("IMG_0001.dng");
+    write_mosaic_dng_for(&raw, "RGGB", "Sony", "ILCE-7M2");
+    let db = dir.join("library.sqlite");
+    greycard_library::Library::open(&db)
+        .unwrap()
+        .index_folder(&dir, &mut |_| {})
+        .unwrap();
+    // Remove the file so any disk read or mmap would fail, and watch maps too.
+    std::fs::remove_file(&raw).unwrap();
+    greycard_core::decode::watch_maps_under(&dir);
+
+    let app = window(1);
+    let (state, _worker) = state_for(&app, vec![raw]);
+    state.borrow_mut().views.index_reader =
+        Some(greycard_library::Library::open_read_only(&db).unwrap());
+    let probed = probe(&state.borrow(), 0).expect("probe from library index");
+    assert_eq!(probed.make, "Sony");
+    assert_eq!(probed.model, "ILCE-7M2");
+    assert_eq!(probed.iso, None);
+    assert_eq!(greycard_core::decode::maps_under(&dir), 0);
+    crate::testing::remove_scratch(state, &dir);
+}

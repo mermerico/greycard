@@ -310,15 +310,30 @@ pub(crate) fn frame_name(st: &State, c: usize) -> String {
     st.key_of(c).map(|k| k.said()).unwrap_or_default()
 }
 
-/// A raw frame's make, model and ISO, read from its metadata without
-/// a pixel decoded; `None` for a picture that is not a raw, or a file
-/// that will not say.
+/// A raw frame's make, model, and ISO, read from the library index when
+/// available or else from its file ends without memory-mapping; `None`
+/// for a picture that is not a raw, or a file that will not say.
 pub(crate) fn probe(st: &State, c: usize) -> Option<greycard_core::decode::Probe> {
     let path = st.path_at(c)?;
     if greycard_core::picture::is_picture_path(path) {
         return None;
     }
-    greycard_core::decode::probe_path(path)
+    if let Some((make, model, iso)) = st
+        .views
+        .index_reader
+        .as_ref()
+        .and_then(|lib| lib.probe_meta(path).ok().flatten())
+        && (!make.is_empty() || !model.is_empty())
+    {
+        return Some(greycard_core::decode::Probe {
+            other_names: greycard_core::decode::rawler_backend::other_names(&make, &model),
+            make,
+            model,
+            iso,
+            ..Default::default()
+        });
+    }
+    greycard_core::decode::foreground(|| greycard_core::decode::probe_ends_path(path))
         .inspect_err(|e| tracing::warn!("{}: metadata: {e}", file_name(path)))
         .ok()
 }

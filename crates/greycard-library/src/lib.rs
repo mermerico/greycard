@@ -2046,6 +2046,29 @@ impl Library {
         Ok(text.flatten().as_deref().and_then(FileMosaic::from_text))
     }
 
+    /// The indexed camera make, model, and ISO for `path`, if the index has
+    /// a row for it with any of those fields populated.
+    pub fn probe_meta(&self, path: &Path) -> Result<Option<(String, String, Option<u32>)>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(Option<String>, Option<String>, Option<i64>)> = self
+            .conn
+            .prepare_cached("SELECT make, model, iso FROM files WHERE path = ?")?
+            .query_row(params![path_bytes(path)], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        Ok(row.and_then(|(make, model, iso)| {
+            let make = make.unwrap_or_default();
+            let model = model.unwrap_or_default();
+            let iso = iso.and_then(|v| u32::try_from(v).ok());
+            if make.is_empty() && model.is_empty() && iso.is_none() {
+                None
+            } else {
+                Some((make, model, iso))
+            }
+        }))
+    }
+
     /// How many files the index holds, the missing among them.
     pub fn len(&self) -> Result<usize> {
         let n: i64 = self
@@ -3855,5 +3878,30 @@ mod tests {
         let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/a/caf\xe9.tif"));
         assert_eq!(path_from_bytes(&path_bytes(&odd)), odd);
         assert_eq!(path_bytes(Path::new("/a/b")), b"/a/b");
+    }
+
+    #[test]
+    fn probe_meta_reads_indexed_camera_and_iso_without_touching_unknown_paths() {
+        let dir = crate::index::tests::scratch("probe-meta");
+        let raw = dir.join("shot.dng");
+        crate::fixture::write_mosaic_dng_for(&raw, "RGGB", "Sony", "ILCE-7M2");
+        let db = dir.join("library.sqlite");
+        let mut lib = Library::open(&db).unwrap();
+        assert_eq!(lib.probe_meta(&raw).unwrap(), None);
+        lib.index_folder(&dir, &mut |_| {}).unwrap();
+        let got = lib.probe_meta(&raw).unwrap();
+        assert_eq!(got, Some(("Sony".into(), "ILCE-7M2".into(), None)));
+        lib.conn
+            .execute(
+                "UPDATE files SET iso = 800 WHERE path = ?",
+                params![path_bytes(&raw)],
+            )
+            .unwrap();
+        assert_eq!(
+            lib.probe_meta(&raw).unwrap(),
+            Some(("Sony".into(), "ILCE-7M2".into(), Some(800)))
+        );
+        drop(lib);
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 }
