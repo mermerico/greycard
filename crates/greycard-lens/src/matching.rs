@@ -20,7 +20,17 @@ pub fn tokens(name: &str) -> Vec<String> {
             let t = cur.trim_end_matches('.').to_string();
             let aperture = t == "f" && next.is_some_and(|c| c.is_ascii_digit() || c == '/');
             if !t.is_empty() && !aperture && !NOISE.contains(&t.as_str()) {
-                out.push(t);
+                match t.as_str() {
+                    "diii" => {
+                        out.push("di".to_string());
+                        out.push("ii".to_string());
+                    }
+                    "diiii" => {
+                        out.push("di".to_string());
+                        out.push("iii".to_string());
+                    }
+                    _ => out.push(t),
+                }
             }
             cur.clear();
         }
@@ -72,6 +82,35 @@ fn without_makers<'a>(
     tokens
 }
 
+/// Generation token when a lens name explicitly states a Roman-numeral
+/// mark ("II", "III", "IV", or "MkII"/"MkIII"/"MkIV"). Tamron's "Di II"
+/// and "Di III" format designators are exempted because they follow "di".
+fn generation(tokens: &[String]) -> Option<u8> {
+    tokens
+        .iter()
+        .enumerate()
+        .find_map(|(i, t)| match t.as_str() {
+            "ii" if i == 0 || tokens[i - 1] != "di" => Some(2),
+            "mkii" => Some(2),
+            "iii" if i == 0 || tokens[i - 1] != "di" => Some(3),
+            "mkiii" => Some(3),
+            "iv" | "mkiv" => Some(4),
+            _ => None,
+        })
+}
+
+/// Series/line markers that identify a distinct optical design or tier.
+const DISTINCT_LINES: &[&str] = &[
+    "evo", "lab", "gm", "za", "plena", "noct", "batis", "loxia", "otus", "milvus", "touit",
+];
+
+/// Whether one side names a distinct optical line that the other lacks.
+fn distinct_line_mismatch(file: &[String], db: &[String]) -> bool {
+    DISTINCT_LINES
+        .iter()
+        .any(|w| file.iter().any(|t| t == w) != db.iter().any(|t| t == w))
+}
+
 /// How well a database name fits a name a file gives: one when the
 /// tokens are the same set, less as they differ, none when a number
 /// on either side is missing from the other (a 24-70 is not a
@@ -110,6 +149,9 @@ pub fn score(file: &[String], db: &[String]) -> Option<f32> {
         .cloned()
         .collect();
     let (file, db) = (&file[..], &db[..]);
+    if generation(file) != generation(db) || distinct_line_mismatch(file, db) {
+        return None;
+    }
     let numbers = |t: &[String]| {
         t.iter()
             .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && !code(t))
@@ -1884,5 +1926,68 @@ mod tests {
         let tl = "Summilux-TL 1:1.4/35 Asph.";
         assert!(db.lenses_off_mount(m11).iter().any(|l| l.name() == tl));
         assert_eq!(db.lens_named(Some(m11), tl).unwrap().name(), tl);
+    }
+
+    #[test]
+    fn generation_and_distinct_line_mismatches_are_rejected() {
+        let mut db = Database::default();
+        db.read_xml(
+            r#"<lensdatabase version="2">
+            <camera><maker>Sony</maker><model>Sony ILCE-7M2</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
+            <lens><maker>Sony</maker><model>FE 35mm f/1.8</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+                <calibration><distortion model="poly3" focal="35" k1="-0.01"/></calibration></lens>
+            <lens><maker>Viltrox</maker><model>Viltrox AF 35mm f/1.8 Z</model><mount>Nikon Z</mount><cropfactor>1</cropfactor>
+                <calibration><distortion model="poly3" focal="35" k1="-0.01"/></calibration></lens>
+            <lens><maker>Sony</maker><model>FE 28-70mm f/3.5-5.6 OSS II</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+                <calibration><distortion model="poly3" focal="28" k1="-0.01"/><distortion model="poly3" focal="70" k1="-0.01"/></calibration></lens>
+            <lens><maker>Sony</maker><model>FE 50mm f/1.4 ZA</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+                <calibration><distortion model="poly3" focal="50" k1="-0.01"/></calibration></lens>
+        </lensdatabase>"#,
+        )
+        .unwrap();
+        let a7m2 = db.camera("Sony", "ILCE-7M2");
+        for name in [
+            "35mm F1.8 II FE EVO",
+            "Viltrox 35mm F1.8 II FE",
+            "35mm F1.8 FE EVO",
+        ] {
+            assert!(
+                db.lens(a7m2, None, name, Some(35.0)).is_none(),
+                "{name} must not match"
+            );
+        }
+        assert!(
+            db.lens(a7m2, None, "FE 28-70mm F3.5-5.6 OSS", Some(35.0))
+                .is_none()
+        );
+        assert_eq!(
+            db.lens(a7m2, None, "FE 28-70mm F3.5-5.6 OSS II", Some(35.0))
+                .map(Lens::name),
+            Some("FE 28-70mm f/3.5-5.6 OSS II")
+        );
+        assert!(db.lens(a7m2, None, "FE 50mm F1.4 GM", Some(50.0)).is_none());
+
+        let t_glued = tokens("TAMRON 50-300mm F4.5-6.3 DiIII VC VXD A069");
+        assert_eq!(
+            t_glued,
+            [
+                "tamron", "50", "300", "4.5", "6.3", "di", "iii", "vc", "vxd", "a", "069"
+            ]
+        );
+        assert!(
+            score(
+                &tokens("50-300mm F4.5-6.3 Di III VC VXD"),
+                &without_maker(t_glued.clone(), "Tamron"),
+            )
+            .is_some()
+        );
+        assert!(
+            score(
+                &tokens("50-300mm F4.5-6.3 Di III VC VXD A069"),
+                &tokens("50-300mm F4.5-6.3 Di III VC VXD"),
+            )
+            .is_some()
+        );
+        assert_eq!(generation(&t_glued), None);
     }
 }
