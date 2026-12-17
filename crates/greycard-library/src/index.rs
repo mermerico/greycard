@@ -60,7 +60,7 @@
 //! ([`crate::nothing_mounted`]). The caller's mount table cannot say
 //! so: once the share is unmounted its folders are local to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -265,8 +265,14 @@ impl Report {
 pub struct TreeWalk {
     root: PathBuf,
     exists: bool,
-    /// The folders still to look at, the next on the end.
-    dirs: Vec<PathBuf>,
+    /// Known folders still to look at in BFS order, next at the front.
+    dirs: VecDeque<PathBuf>,
+    /// Newly discovered folders prioritized ahead of older indexed folders.
+    priority_dirs: VecDeque<PathBuf>,
+    /// Folders (and their ancestors up to `root`) already present in the index
+    /// when this walk began.
+    known_dirs: HashSet<Vec<u8>>,
+    known_seeded: bool,
     visited: HashSet<Vec<u8>>,
     /// Folders found empty with rows under them, or unreadable:
     /// nothing under them is marked.
@@ -346,11 +352,16 @@ impl TreeWalk {
         let out = |d: &PathBuf| left_out.iter().any(|l| d.starts_with(l));
         // The folder it stopped inside, left out now: what it did there
         // is kept with the walk's report, not counted with another's.
-        if self.dirs.last().is_some_and(out)
+        if self
+            .priority_dirs
+            .front()
+            .or_else(|| self.dirs.front())
+            .is_some_and(out)
             && let Some(partial) = self.partial.take()
         {
             self.report.add(partial);
         }
+        self.priority_dirs.retain(|d| !out(d));
         self.dirs.retain(|d| !out(d));
         self.left_out = left_out;
     }
@@ -394,10 +405,17 @@ impl TreeWalk {
         self.waiting(dir, at)
     }
 
+    /// Next folder to walk: newly discovered (or resumed) folders first.
+    fn pop_dir(&mut self) -> Option<PathBuf> {
+        self.priority_dirs
+            .pop_front()
+            .or_else(|| self.dirs.pop_front())
+    }
+
     /// Stopped at `dir` with nothing asked, a read still out: not
     /// counted against anything.
     fn waiting(&mut self, dir: PathBuf, at: PathBuf) -> Report {
-        self.dirs.push(dir);
+        self.priority_dirs.push_front(dir);
         Report {
             unanswered: Some(at),
             ..self.stopped()
@@ -478,33 +496,67 @@ pub fn is_indexed_path(path: &Path) -> bool {
 /// The files of one folder, sorted, not descending.
 #[cfg(test)]
 fn list_folder(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    list_folder_marked(dir).map(|(files, _)| files)
+    list_dir_once(dir).map(|listed| listed.files)
 }
 
-/// [`list_folder`], and whether the sidecars' folder is in it: where it
-/// is not, there are no carried sets to look for.
-fn list_folder_marked(dir: &Path) -> std::io::Result<(Vec<PathBuf>, bool)> {
+type FolderSubfolders = Vec<(PathBuf, bool)>;
+
+struct DirListing {
+    files: Vec<PathBuf>,
+    subfolders: FolderSubfolders,
+    hidden: bool,
+    empty: bool,
+}
+
+/// List a folder in one `read_dir` pass: indexed media files (sorted),
+/// subfolders to walk into (sorted by path), whether the sidecars' folder
+/// is present, and whether the folder had no entries at all.
+fn list_dir_once(dir: &Path) -> std::io::Result<DirListing> {
+    let mut files = Vec::new();
+    let mut subfolders = Vec::new();
     let mut hidden = false;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .inspect(|e| {
-            hidden |= e.file_name() == greycard_edit::SIDECAR_FOLDER
-                && e.file_type().is_ok_and(|t| t.is_dir());
-        })
-        .filter(|e| is_indexed_path(&e.path()))
-        // Regular files, or links to them: a named pipe's read would
-        // never return. The entry's own type, from the listing, so a
-        // folder over a share costs no round trip a file; only a link
-        // is followed.
-        .filter(|e| match e.file_type() {
-            Ok(t) if t.is_symlink() => e.path().is_file(),
-            Ok(t) => t.is_file(),
-            Err(_) => false,
-        })
-        .map(|e| e.path())
-        .collect();
+    let mut empty = true;
+    for entry in std::fs::read_dir(dir)? {
+        empty = false;
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        let path = entry.path();
+        let kind = entry.file_type();
+        if name == greycard_edit::SIDECAR_FOLDER && kind.as_ref().is_ok_and(|t| t.is_dir()) {
+            hidden = true;
+        }
+        match &kind {
+            Ok(t) if t.is_symlink() => {
+                let meta = std::fs::metadata(&path);
+                if meta.as_ref().is_ok_and(|m| m.is_file()) {
+                    if is_indexed_path(&path) {
+                        files.push(path);
+                    }
+                } else if meta.as_ref().is_ok_and(|m| m.is_dir())
+                    && !greycard_core::decode::is_passed_over(Path::new(&name))
+                {
+                    subfolders.push((path, true));
+                }
+            }
+            Ok(t) if t.is_file() && is_indexed_path(&path) => {
+                files.push(path);
+            }
+            Ok(t) if t.is_dir() && !greycard_core::decode::is_passed_over(Path::new(&name)) => {
+                subfolders.push((path, false));
+            }
+            _ => {}
+        }
+    }
     files.sort();
-    Ok((files, hidden))
+    subfolders.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(DirListing {
+        files,
+        subfolders,
+        hidden,
+        empty,
+    })
 }
 
 /// Whether a folder is gone: not there, or something not a folder in
@@ -536,28 +588,6 @@ fn gone_of(meta: std::io::Result<std::fs::Metadata>) -> std::io::Result<bool> {
 /// Whether a folder has no entries at all, hidden ones included.
 fn is_empty_dir(dir: &Path) -> std::io::Result<bool> {
     Ok(std::fs::read_dir(dir)?.next().is_none())
-}
-
-/// The folders in `dir` a tree pass goes into, not hidden and not
-/// another program's package ([`greycard_core::decode::is_passed_over`]),
-/// each with whether it is a link to a folder (named in the report, not
-/// gone into).
-fn subfolders(dir: &Path) -> std::io::Result<Vec<(PathBuf, bool)>> {
-    let mut found = Vec::new();
-    for entry in std::fs::read_dir(dir)?.filter_map(|e| e.ok()) {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if greycard_core::decode::is_passed_over(Path::new(&entry.file_name())) {
-            continue;
-        }
-        if kind.is_symlink() && entry.path().is_dir() {
-            found.push((entry.path(), true));
-        } else if kind.is_dir() {
-            found.push((entry.path(), false));
-        }
-    }
-    Ok(found)
 }
 
 /// `read` of `path`, under a network mount's limit when `far` says it
@@ -1067,6 +1097,7 @@ impl Library {
     ) -> Result<Report> {
         let far = self.far_recorded(dir);
         self.index_folder_far(dir, progress, stop, far.as_ref(), given_up)
+            .map(|(report, _)| report)
     }
 
     /// Forget the files given up on under `root`, canonical as the index
@@ -1162,6 +1193,37 @@ impl Library {
 
     /// [`Library::index_folder_until`] with its reads over a network
     /// mount's limit, when `far` says it is on one.
+    fn known_folders_under(&mut self, root: &Path) -> Result<HashSet<Vec<u8>>> {
+        let root_bytes = path_bytes(root);
+        let prefix = under_prefix(&root_bytes);
+        let mut stmt = self.conn_mut().prepare_cached(
+            "SELECT DISTINCT folder FROM files \
+             WHERE folder = ?1 OR substr(folder, 1, ?2) = ?3",
+        )?;
+        let rows = stmt.query_map(params![root_bytes, prefix.len() as i64, prefix], |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        let mut known = HashSet::new();
+        for row in rows {
+            let folder = row?;
+            known.insert(folder.clone());
+            // Intermediate folders (e.g. `2025/` above `2025/01/`) may hold no
+            // files directly; mark ancestors up to `root` known so only truly
+            // unindexed folders jump ahead of the walk.
+            let mut cur = path_from_bytes(&folder);
+            while let Some(parent) = cur.parent() {
+                if parent == root || !parent.starts_with(root) {
+                    break;
+                }
+                if !known.insert(path_bytes(parent)) {
+                    break;
+                }
+                cur = parent.to_path_buf();
+            }
+        }
+        Ok(known)
+    }
+
     fn index_folder_far(
         &mut self,
         dir: &Path,
@@ -1169,7 +1231,7 @@ impl Library {
         stop: &dyn Fn() -> bool,
         far: Option<&Far>,
         given_up: &[PathBuf],
-    ) -> Result<Report> {
+    ) -> Result<(Report, Option<FolderSubfolders>)> {
         // A read of the folder itself that went unanswered: stopped
         // before its first file, to be done again when the share answers.
         let far_said = |e: &std::io::Error| far.is_some() && crate::far::is_unanswered(e);
@@ -1180,7 +1242,7 @@ impl Library {
             ..Report::default()
         };
         let Some((dir, exists)) = resolve_far(far, dir)? else {
-            return Ok(unanswered());
+            return Ok((unanswered(), None));
         };
         let folder = path_bytes(&dir);
         if !exists && !has_rows_under(self.conn_mut(), &folder)? {
@@ -1197,35 +1259,32 @@ impl Library {
             Ok(Some(point)) => {
                 return Err(Error::Io(crate::far::nothing_mounted_at(&point, &dir)));
             }
-            Err(Error::Io(e)) if far_said(&e) => return Ok(unanswered()),
+            Err(Error::Io(e)) if far_said(&e) => return Ok((unanswered(), None)),
             Err(e) => return Err(e),
         }
-        let (files, hidden) = if exists {
-            match read_far(far, &dir, list_folder_marked) {
-                Ok(listed) => listed,
-                Err(e) if far_said(&e) => return Ok(unanswered()),
+        let (files, subfolders, hidden, dir_empty) = if exists {
+            match read_far(far, &dir, list_dir_once) {
+                Ok(listed) => (
+                    listed.files,
+                    Some(listed.subfolders),
+                    listed.hidden,
+                    listed.empty,
+                ),
+                Err(e) if far_said(&e) => return Ok((unanswered(), None)),
                 Err(e) => return Err(e.into()),
             }
         } else {
-            (Vec::new(), false)
+            (Vec::new(), None, false, false)
         };
-        let empty = || match read_far(far, &dir, is_empty_dir) {
-            Ok(empty) => Ok(Some(empty)),
-            Err(e) if far_said(&e) => Ok(None),
-            Err(e) => Err(Error::from(e)),
-        };
-        if exists && files.is_empty() && has_rows_under(self.conn_mut(), &folder)? {
-            match empty()? {
-                None => return Ok(unanswered()),
-                Some(false) => {}
-                Some(true) => {
-                    log::info!("{}: empty on disk, left as it was", dir.display());
-                    return Ok(Report {
-                        unavailable: vec![dir],
-                        ..Report::default()
-                    });
-                }
-            }
+        if exists && files.is_empty() && dir_empty && has_rows_under(self.conn_mut(), &folder)? {
+            log::info!("{}: empty on disk, left as it was", dir.display());
+            return Ok((
+                Report {
+                    unavailable: vec![dir],
+                    ..Report::default()
+                },
+                subfolders,
+            ));
         }
         let existing = rows_in_folder(self.conn_mut(), &folder)?;
         // A HEIF in PQ or HLG is no frame (no decode here takes it), told
@@ -1298,7 +1357,7 @@ impl Library {
         if hidden && !report.stopped {
             (report.sets, report.sets_stale) = self.read_sets(&dir, far);
         }
-        Ok(report)
+        Ok((report, subfolders))
     }
 
     /// The carried sets in `dir` not read on this connection at the
@@ -1393,7 +1452,10 @@ impl Library {
             None => (root.to_path_buf(), true, true),
         };
         Ok(TreeWalk {
-            dirs: vec![root.clone()],
+            dirs: VecDeque::from([root.clone()]),
+            priority_dirs: VecDeque::new(),
+            known_dirs: HashSet::new(),
+            known_seeded: false,
             root,
             exists,
             visited: HashSet::new(),
@@ -1444,7 +1506,10 @@ impl Library {
                 return Err(no_such_folder(&root));
             }
             walk.unresolved = false;
-            walk.dirs = vec![root.clone()];
+            walk.dirs = VecDeque::from([root.clone()]);
+            walk.priority_dirs.clear();
+            walk.known_dirs.clear();
+            walk.known_seeded = false;
             walk.root = root;
             walk.exists = exists;
             // What is left out, filtered against the root as it is now.
@@ -1477,12 +1542,16 @@ impl Library {
             }
         }
         let root = walk.root.clone();
+        if !walk.known_seeded {
+            walk.known_dirs = self.known_folders_under(&root)?;
+            walk.known_seeded = true;
+        }
         let mut first = true;
-        while let Some(dir) = walk.dirs.pop() {
+        while let Some(dir) = walk.pop_dir() {
             // Between folders as well as between batches: a tree of
             // small folders never fills a batch.
             if !first && stop() {
-                walk.dirs.push(dir);
+                walk.priority_dirs.push_front(dir);
                 return Ok(walk.stopped());
             }
             first = false;
@@ -1512,7 +1581,7 @@ impl Library {
             let given_up = std::mem::take(&mut walk.given_up);
             let one = self.index_folder_far(&dir, progress, stop, far.as_ref(), &given_up);
             walk.given_up = given_up;
-            let one = match one {
+            let (one, subfolders) = match one {
                 Ok(one) => one,
                 // Its read went unanswered: not a folder that cannot be
                 // read, and the folders under it not ones the walk never
@@ -1552,24 +1621,23 @@ impl Library {
                 return Ok(if let Some(at) = unanswered {
                     walk.unanswered(dir, at)
                 } else {
-                    walk.dirs.push(dir);
+                    walk.priority_dirs.push_front(dir);
                     walk.stopped()
                 });
             }
 
-            // Its subfolders listed before its files are counted: a
-            // listing that goes unanswered has the folder done again,
-            // its files unchanged to the second look, when the share
-            // answers.
-            let listing = if walk.exists {
-                Some(read_far(walk.far.as_ref(), &dir, subfolders))
+            // When a folder vanished or hit file errors mid-pass, check once
+            // whether the directory itself is still readable so disk-drop
+            // detection still catches shares that disappeared during the pass.
+            let dir_check = if walk.exists && (subfolders.is_none() || !one.errors.is_empty()) {
+                Some(read_far(walk.far.as_ref(), &dir, is_empty_dir))
             } else {
                 None
             };
             if far.is_some()
-                && listing
+                && dir_check
                     .as_ref()
-                    .is_some_and(|l| l.as_ref().is_err_and(crate::far::is_unanswered))
+                    .is_some_and(|r| r.as_ref().is_err_and(crate::far::is_unanswered))
             {
                 walk.partial = Some(one);
                 return Ok(walk.unanswered(dir.clone(), dir));
@@ -1581,32 +1649,36 @@ impl Library {
             }
             walk.report.add(one);
             walk.visited.insert(path_bytes(&dir));
-            let Some(listing) = listing else {
-                continue;
-            };
-            let mut under = Vec::new();
-            let listing = match listing {
-                Ok(l) => l,
-                Err(e) if dir != root => {
+            if let Some(Err(e)) = dir_check {
+                if dir != root {
                     walk.may_pass(&dir, &e);
                     walk.report.errors.push((dir.clone(), e.to_string()));
                     walk.report.unreadable.push(dir.clone());
                     walk.shielded.push(under_prefix(&path_bytes(&dir)));
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                return Err(e.into());
+            }
+            let Some(listing) = subfolders else {
+                continue;
             };
+            let mut new_under = Vec::new();
+            let mut old_under = Vec::new();
             for (path, link) in listing {
                 if link {
                     walk.report.skipped.push(path);
                 } else if !walk.leaves_out(&path) {
-                    under.push(path);
+                    if walk.known_dirs.contains(&path_bytes(&path)) {
+                        old_under.push(path);
+                    } else {
+                        new_under.push(path);
+                    }
                 }
             }
-            // Popped from the end, so reversed to walk in name order.
-            under.sort();
-            under.reverse();
-            walk.dirs.extend(under);
+            new_under.sort();
+            old_under.sort();
+            walk.priority_dirs.extend(new_under);
+            walk.dirs.extend(old_under);
         }
         // A folder gone between its listing and its read is an ordinary
         // delete under a root that still reads and is not empty; under one
@@ -15718,5 +15790,67 @@ pub(crate) mod tests {
         assert_eq!(second.changed, 0, "not hashed again: {second:?}");
         assert_ne!(row.hash, before, "the raw's own hash");
         assert_eq!((row.gcd, row.meta.rating), (true, 3), "{row:?}");
+    }
+
+    #[test]
+    fn list_dir_once_collects_files_subfolders_sidecar_folder_and_empty_state() {
+        let dir = scratch("list-dir-once");
+        let empty = list_dir_once(&dir).unwrap();
+        assert!(empty.empty);
+        assert!(!empty.hidden);
+        assert!(empty.files.is_empty());
+        assert!(empty.subfolders.is_empty());
+
+        write_frame(&dir.join("b.tif"), &R5, 1);
+        write_frame(&dir.join("a.tif"), &R5, 2);
+        std::fs::write(dir.join("notes.txt"), "ignored").unwrap();
+        std::fs::create_dir_all(dir.join("sub_z")).unwrap();
+        std::fs::create_dir_all(dir.join("sub_a")).unwrap();
+        std::fs::create_dir_all(dir.join(greycard_edit::SIDECAR_FOLDER)).unwrap();
+
+        let listed = list_dir_once(&dir).unwrap();
+        assert!(!listed.empty);
+        assert!(listed.hidden);
+        assert_eq!(listed.files, vec![dir.join("a.tif"), dir.join("b.tif")]);
+        assert_eq!(
+            listed.subfolders,
+            vec![(dir.join("sub_a"), false), (dir.join("sub_z"), false)]
+        );
+        greycard_core::testing::remove_dir_retry(&dir);
+    }
+
+    #[test]
+    fn walk_until_discovers_new_folders_before_rewalking_older_indexed_folders() {
+        let dir = scratch("new-folders-first");
+        let older_parent = dir.join("2024");
+        let older_leaf = older_parent.join("01");
+        std::fs::create_dir_all(&older_leaf).unwrap();
+        write_frame(&older_leaf.join("old.tif"), &R5, 1);
+
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.index_tree(&dir, &mut quiet()).unwrap();
+
+        let new_top = dir.join("2025_new");
+        let new_sub = older_parent.join("02_new");
+        std::fs::create_dir_all(&new_top).unwrap();
+        std::fs::create_dir_all(&new_sub).unwrap();
+        write_frame(&new_top.join("new_top.tif"), &R5, 2);
+        write_frame(&new_sub.join("new_sub.tif"), &R5, 3);
+
+        let mut seen = Vec::new();
+        let mut walk = lib.tree_walk(&dir).unwrap();
+        lib.walk_until(&mut walk, &mut |p| seen.push(p.path.to_path_buf()), &|| {
+            false
+        })
+        .unwrap();
+
+        let pos = |name: &str| {
+            seen.iter()
+                .position(|p| p.file_name().is_some_and(|n| n == name))
+                .unwrap_or_else(|| panic!("missing {name} in {seen:?}"))
+        };
+        assert!(pos("new_top.tif") < pos("old.tif"), "{seen:?}");
+        assert!(pos("new_sub.tif") < pos("old.tif"), "{seen:?}");
+        greycard_core::testing::remove_dir_retry(&dir);
     }
 }
