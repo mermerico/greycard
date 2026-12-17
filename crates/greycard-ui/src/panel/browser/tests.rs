@@ -719,7 +719,7 @@ fn pictures_that_came_while_hidden_wait_for_a_cell_when_the_filter_clears() {
 /// and leaves the rest to a timer, whose turn takes them.
 #[test]
 fn a_batch_left_over_a_turn_is_taken_on_the_next() {
-    use crate::panel::deliver::take_thumbnails;
+    use crate::panel::deliver::{THUMBS_AT_ONCE, take_thumbnails};
     let app = window(100);
     let files = crate::testing::folder(100);
     let (state, _worker) = crate::testing::state_for(&app, files.clone());
@@ -728,7 +728,11 @@ fn a_batch_left_over_a_turn_is_taken_on_the_next() {
     let batch = crate::thumbpool::Batch::of((0..100).map(|i| picture_for(&files, i)).collect());
     take_thumbnails(&app, &state, batch, std::time::Duration::ZERO);
     let taken = |st: &State| st.views.thumb_base.iter().filter(|b| b.is_some()).count();
-    assert_eq!(taken(&state.borrow()), 32, "one slice in a turn of nothing");
+    assert_eq!(
+        taken(&state.borrow()),
+        THUMBS_AT_ONCE,
+        "one slice in a turn of nothing"
+    );
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(1));
     slint::platform::update_timers_and_animations();
     assert_eq!(taken(&state.borrow()), 100, "the rest on the timer's turn");
@@ -1358,9 +1362,10 @@ fn a_turn_takes_pictures_in_for_as_long_as_the_frame_took() {
     assert_eq!(thumb_turn(None), THUMB_TURN);
     assert_eq!(thumb_turn(Some(Duration::from_millis(1))), THUMB_TURN);
     assert_eq!(
-        thumb_turn(Some(Duration::from_millis(60))),
-        Duration::from_millis(60)
+        thumb_turn(Some(Duration::from_millis(12))),
+        Duration::from_millis(12)
     );
+    assert_eq!(thumb_turn(Some(Duration::from_millis(60))), THUMB_TURN_MOST);
     assert_eq!(thumb_turn(Some(Duration::from_secs(2))), THUMB_TURN_MOST);
 }
 

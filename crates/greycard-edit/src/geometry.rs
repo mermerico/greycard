@@ -2302,6 +2302,9 @@ impl Crop {
 /// picture in the viewport can never disagree about which way a
 /// turn goes.
 pub fn turn_pixels(w: u32, h: u32, rgb: &[u8], turns: u8, flip: bool) -> (u32, u32, Vec<u8>) {
+    if turns.is_multiple_of(4) && !flip {
+        return (w, h, rgb.to_vec());
+    }
     let geometry = Geometry {
         turns,
         flip,
@@ -6220,5 +6223,27 @@ mod tests {
                 .max((crop.h / max.h - 1.0).abs());
             assert!(kept < 1e-4, "{said}: {max:?} to {crop:?}");
         });
+    }
+
+    #[test]
+    fn turn_pixels_fast_path_and_rotations_match_expected_pixels() {
+        let rgb = vec![
+            1, 2, 3, 4, 5, 6, 7, 8, 9, // row 0: (0,0), (1,0), (2,0)
+            10, 11, 12, 13, 14, 15, 16, 17, 18, // row 1: (0,1), (1,1), (2,1)
+        ];
+        assert_eq!(turn_pixels(3, 2, &rgb, 0, false), (3, 2, rgb.clone()));
+        assert_eq!(turn_pixels(3, 2, &rgb, 4, false), (3, 2, rgb.clone()));
+        let (fw, fh, flipped) = turn_pixels(3, 2, &rgb, 0, true);
+        assert_eq!((fw, fh), (3, 2));
+        assert_eq!(
+            flipped,
+            vec![
+                7, 8, 9, 4, 5, 6, 1, 2, 3, // row 0 reversed
+                16, 17, 18, 13, 14, 15, 10, 11, 12, // row 1 reversed
+            ]
+        );
+        let (rw, rh, rotated) = turn_pixels(3, 2, &rgb, 1, false);
+        assert_eq!((rw, rh), (2, 3));
+        assert_eq!(rotated.len(), 2 * 3 * 3);
     }
 }

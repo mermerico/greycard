@@ -1005,9 +1005,16 @@ pub(crate) fn show_thumb(st: &mut State, app: &App, i: usize, turns: u8, flip: b
         return;
     }
     st.views.thumb_shown[i] = Some((turns, flip));
-    let (pw, ph, turned) = greycard_edit::geometry::turn_pixels(*w, *h, rgb, turns, flip);
-    let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(pw, ph);
-    buf.make_mut_bytes().copy_from_slice(&turned);
+    let buf = if turns.is_multiple_of(4) && !flip {
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(*w, *h);
+        buf.make_mut_bytes().copy_from_slice(rgb);
+        buf
+    } else {
+        let (pw, ph, turned) = greycard_edit::geometry::turn_pixels(*w, *h, rgb, turns, flip);
+        let mut buf = slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(pw, ph);
+        buf.make_mut_bytes().copy_from_slice(&turned);
+        buf
+    };
     let model = app.get_thumbs();
     if let Some(mut t) = model.row_data(row) {
         t.image = slint::Image::from_rgb8(buf);

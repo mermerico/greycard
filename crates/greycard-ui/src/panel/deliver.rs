@@ -544,12 +544,12 @@ pub(crate) fn take_thumbnail(st: &mut State, app: &App, outcome: Outcome) {
 pub(crate) const THUMB_TURN: Duration = Duration::from_millis(8);
 
 /// The most: how long input can wait on the pictures, on top of the
-/// frame it was already waiting on.
-pub(crate) const THUMB_TURN_MOST: Duration = Duration::from_millis(100);
+/// frame it was already waiting on (capped to one 60 Hz frame budget).
+pub(crate) const THUMB_TURN_MOST: Duration = Duration::from_millis(16);
 
 /// How many pictures are taken from the outbox at a time, between
 /// looks at the clock.
-const THUMBS_AT_ONCE: usize = 32;
+pub(crate) const THUMBS_AT_ONCE: usize = 8;
 
 /// How long a turn takes pictures in for, when the window spent
 /// `between` on the frame and the input since the last: as long
