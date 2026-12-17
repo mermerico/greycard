@@ -181,7 +181,9 @@ pub(crate) fn open_loaded(
             .cloned()
             .collect(),
     );
-    // Which frames show their edit, before any picture is asked for.
+    // Which frames show their edit, and their indexed cache keys, before
+    // any picture is asked for.
+    crate::rows::send_index_keys(&st, worker);
     crate::edited::note_list(&st, worker);
     // The new folder's rows as the index has them now, and a pass
     // over it on the indexer's thread to bring them up to date.

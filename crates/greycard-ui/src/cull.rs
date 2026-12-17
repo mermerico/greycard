@@ -557,6 +557,9 @@ pub struct Want {
     /// frame's edit stores a crop of its own, made on the whole sensor,
     /// which the picture standing in for its develop must show.
     pub whole: bool,
+    /// Indexed content hash when known, avoiding a 64 KB `hash_file` read
+    /// over a network mount on edited-preview lookups.
+    pub hash: Option<String>,
     /// Of a frame on screen now, the loupe's chosen one or a compare's,
     /// or of one next to it, the next an arrow shows: its reads never
     /// wait at the gate on the buffers a file's length
@@ -579,8 +582,14 @@ impl Want {
             picture: None,
             develop: false,
             whole: false,
+            hash: None,
             shown: false,
         }
+    }
+
+    /// The same want, carrying the frame's indexed content hash when known.
+    pub fn with_hash(self, hash: Option<String>) -> Self {
+        Self { hash, ..self }
     }
 
     /// The same want, of the camera's picture alone when `camera`.
@@ -1067,7 +1076,10 @@ pub fn fetch(
     if want.size > 0
         && let Some(edited) = edited
         && let shows @ crate::edited_pictures::Shows::Edit(_) = edited.shows_tile(&want.frame())
-        && let Ok(hash) = greycard_library::hash_file(&want.path)
+        && let Some(hash) = want
+            .hash
+            .clone()
+            .or_else(|| greycard_library::hash_file(&want.path).ok())
         && let Some(thumb) = edited.lookup(&hash, crate::edited_pictures::BIG, shows)
     {
         deliver(Loaded::Ok {

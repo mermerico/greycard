@@ -68,7 +68,11 @@ pub fn fetch(
         Source::File => {
             let shows = edited.map_or(Shows::Camera, |e| e.shows(&want.frame()));
             let hash = (shows != Shows::Camera)
-                .then(|| greycard_library::hash_file(&want.path).ok())
+                .then(|| {
+                    want.hash
+                        .clone()
+                        .or_else(|| greycard_library::hash_file(&want.path).ok())
+                })
                 .flatten();
             (hash, shows)
         }

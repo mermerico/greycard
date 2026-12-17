@@ -100,7 +100,7 @@ const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8 + 4 + 16;
 /// The JPEG's quality: the preview it came from was a JPEG already,
 /// and at a few hundred pixels 90 is indistinguishable from the
 /// picture in memory.
-const QUALITY: u8 = 90;
+pub const QUALITY: u8 = 90;
 /// Beyond any thumbnail's side, so a header that claims more is
 /// refused before anything is allocated for it.
 const MAX_SIDE: u32 = 8192;
@@ -352,16 +352,21 @@ impl Thumbs {
         std::fs::read(self.entry_path(hash, size, tag)).ok()
     }
 
+    /// Update the modification time of an entry file for recency without
+    /// holding a lock on the cache. A failure costs an early eviction at worst.
+    pub fn touch_entry(path: &Path) {
+        if let Ok(f) = std::fs::File::options().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
+    }
+
     /// The entry read by [`read`](Self::read) decoded (`used`) or not:
     /// a good one's recency is set to now, for the eviction, and a
     /// damaged one of `len` bytes is removed and taken off the count.
     pub fn settle(&mut self, hash: &str, size: u32, tag: Tag, used: bool, len: u64) {
         let path = self.entry_path(hash, size, tag);
         if used {
-            // A failure here costs an early eviction at worst.
-            if let Ok(f) = std::fs::File::options().write(true).open(&path) {
-                let _ = f.set_modified(SystemTime::now());
-            }
+            Self::touch_entry(&path);
             return;
         }
         // A good entry renamed into place since the damaged one was read

@@ -62,6 +62,8 @@ mod writer;
 use self::decode::open;
 #[cfg(test)]
 use self::develop::develop_job;
+#[cfg(test)]
+use self::thumbs::cached_thumbnail_noting;
 use self::{
     base::{FrameKept, KeptMaskPicture, Stages, WorkerModels, timed, window_steps},
     decode::{lens_report, open_told, timed_open},
@@ -70,12 +72,13 @@ use self::{
     export::{Written, export_open, export_other, seeded, walk_for_export},
     keep::keep_open,
     masks::{MasksMade, learned_masks, masks_for, person_on},
-    thumbs::{cached_thumbnail_noting, thumb_lookup},
+    thumbs::{IndexKeys, NetworkRoots, cached_thumbnail_indexed, thumb_lookup_indexed},
 };
 
 pub(crate) use self::base::{learned_failure, network, run_tiling};
 #[cfg(any(test, feature = "testing"))]
 pub use self::prefetch::{behind_prefetch, claim};
+pub(crate) use self::thumbs::cache_get_unlocked;
 pub use self::thumbs::{
     THUMB_RECIPE, THUMB_WIDTH, count_thumb_cache, earlier_recipe, thumb_recipe,
 };
@@ -1160,6 +1163,10 @@ pub struct Worker {
     /// Which frames show their edit, and the pictures made from it, in
     /// the same cache (`edited`).
     edited: Arc<crate::edited_pictures::Edited>,
+    /// Indexed `(hash, stamp)` keys per file path for warm thumbnail lookups.
+    index_keys: IndexKeys,
+    /// Network mount roots for skipping stat/hash on warm thumbnail lookups.
+    network_roots: NetworkRoots,
 }
 
 /// The worker's background side: the thumbnails' own threads, shared

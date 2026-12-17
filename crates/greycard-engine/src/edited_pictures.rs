@@ -1143,14 +1143,14 @@ impl Edited {
     /// The picture of the edit kept for content `hash` at `size`, as
     /// `shows` says, or `None`: the camera's then stands in. The open
     /// frame's develop's picture first, then the reduced develop's. The
-    /// JPEG is decoded outside the cache's lock.
+    /// file read, JPEG decode, and recency touch happen outside the cache's lock.
     pub fn lookup(&self, hash: &str, size: u32, shows: Shows) -> Option<Thumb> {
         // Asked outside the cache's lock: it may stat a file.
         let undepthed_too = match shows {
             Shows::Edit(k) => self.undepthed_stands(hash, k) != Some(false),
             _ => false,
         };
-        let (tag, bytes) = {
+        let candidates: Vec<(Tag, std::path::PathBuf)> = {
             let cache = self.cache.lock().expect("thumbnail cache");
             let cache = cache.as_ref().filter(|c| c.cap() > 0)?;
             let tags: Vec<Tag> = match shows {
@@ -1166,13 +1166,23 @@ impl Edited {
                 Shows::Newest => vec![cache.newest(hash, &EDIT_RECIPES)?],
             };
             tags.into_iter()
-                .find_map(|tag| Some((tag, cache.read(hash, size, tag)?)))?
+                .map(|tag| (tag, cache.entry_path(hash, size, tag)))
+                .collect()
         };
-        let thumb = greycard_library::thumbs::decode(&bytes, tag);
-        if let Some(cache) = self.cache.lock().expect("thumbnail cache").as_mut() {
-            cache.settle(hash, size, tag, thumb.is_some(), bytes.len() as u64);
+        for (tag, path) in candidates {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let thumb = greycard_library::thumbs::decode(&bytes, tag);
+            if thumb.is_some() {
+                greycard_library::thumbs::Thumbs::touch_entry(&path);
+                return thumb;
+            }
+            if let Some(cache) = self.cache.lock().expect("thumbnail cache").as_mut() {
+                cache.settle(hash, size, tag, false, bytes.len() as u64);
+            }
         }
-        thumb
+        None
     }
 
     /// Whether every picture of the edit is kept for `hash` under `key`,

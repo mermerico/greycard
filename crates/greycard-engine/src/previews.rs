@@ -30,7 +30,7 @@ use std::time::Instant;
 use greycard_core::raw::Orientation;
 use greycard_library::thumbs::{Tag, Thumb};
 
-use crate::worker::{ThumbCache, earlier_recipe, file_stat, thumb_recipe, thumb_tag, thumbnail};
+use crate::worker::{ThumbCache, earlier_recipe, file_stat, thumb_recipe, thumbnail};
 
 /// A preview's long edge. Past a 1440p loupe's fitted view and half a
 /// 4K one, so a fitted frame is not magnified on a desktop screen; at
@@ -66,13 +66,13 @@ pub const ROOM: f64 = 0.75;
 pub const FROM_PICTURES_AT_ONCE: usize = 2;
 
 /// A preview owed: the key the thumbnail's lookup found, and the
-/// file's stat then, which a making checks again so a file changed
-/// since is not kept under its old key.
+/// file's stat then (if read), which a making checks again so a file
+/// changed since is not kept under its old key.
 #[derive(Debug, Clone)]
 pub struct Owed {
     hash: String,
     tag: Tag,
-    stat: (u64, u64),
+    stat: Option<(u64, u64)>,
 }
 
 /// A preview made and kept.
@@ -176,10 +176,23 @@ impl Previews {
     /// a preview when it is under a root and the cache has none for
     /// that key. One stat of the cache's own entry; nothing of the file.
     pub fn note(&self, path: &Path, stat: (u64, u64), hash: &str) {
+        self.note_inner(path, Some(stat), stat.1, hash);
+    }
+
+    /// Note a frame as owed a preview using its indexed stamp and hash,
+    /// without stat'ing the file over the network when a warm thumbnail hits.
+    pub fn note_indexed(&self, path: &Path, stamp: u64, hash: &str) {
+        self.note_inner(path, None, stamp, hash);
+    }
+
+    fn note_inner(&self, path: &Path, stat: Option<(u64, u64)>, stamp: u64, hash: &str) {
         if !self.under_a_root(path) {
             return;
         }
-        let tag = thumb_tag(path, stat);
+        let tag = Tag {
+            recipe: thumb_recipe(path),
+            stamp,
+        };
         let kept = self
             .cache
             .lock()
@@ -241,10 +254,16 @@ impl Previews {
     /// the cache had no room, one was kept meanwhile, or the file
     /// changed under it.
     pub fn make(&self, path: &Path) -> anyhow::Result<Option<Made>> {
-        let Some(owed) = self.take(path) else {
+        let Some(mut owed) = self.take(path) else {
             return Ok(None);
         };
-        if self.kept_already(&owed) || file_stat(path) != Some(owed.stat) {
+        let cur_stat = file_stat(path);
+        match owed.stat {
+            Some(s) if cur_stat != Some(s) => return Ok(None),
+            None => owed.stat = cur_stat,
+            Some(_) => {}
+        }
+        if owed.stat.is_none() || self.kept_already(&owed) {
             return Ok(None);
         }
         let started = Instant::now();
@@ -288,11 +307,18 @@ impl Previews {
         picture: &image::RgbImage,
         orientation: Orientation,
     ) -> Option<Made> {
-        if self.kept_already(owed) || file_stat(path) != Some(owed.stat) {
+        let mut owed = owed.clone();
+        let cur_stat = file_stat(path);
+        match owed.stat {
+            Some(s) if cur_stat != Some(s) => return None,
+            None => owed.stat = cur_stat,
+            Some(_) => {}
+        }
+        if owed.stat.is_none() || self.kept_already(&owed) {
             return None;
         }
         let started = Instant::now();
-        self.keep(path, owed, sized(picture, orientation), started)
+        self.keep(path, &owed, sized(picture, orientation), started)
     }
 
     fn kept_already(&self, owed: &Owed) -> bool {
@@ -308,7 +334,7 @@ impl Previews {
     /// which every thumbnail lookup and the window's delete take; only
     /// the write, the rename and the count are under it.
     fn keep(&self, path: &Path, owed: &Owed, thumb: Thumb, started: Instant) -> Option<Made> {
-        if file_stat(path) != Some(owed.stat) {
+        if owed.stat.is_some_and(|s| file_stat(path) != Some(s)) {
             tracing::debug!(
                 "preview {}: the file changed while it was made; not kept",
                 path.display()
@@ -360,17 +386,7 @@ impl Previews {
 
     fn get_at(&self, hash: &str, recipe: u16, stamp: u64) -> Option<Thumb> {
         let tag = Tag { recipe, stamp };
-        let bytes = self
-            .cache
-            .lock()
-            .expect("thumbnail cache")
-            .as_ref()?
-            .read(hash, SIZE, tag)?;
-        let thumb = greycard_library::thumbs::decode(&bytes, tag);
-        if let Some(cache) = self.cache.lock().expect("thumbnail cache").as_mut() {
-            cache.settle(hash, SIZE, tag, thumb.is_some(), bytes.len() as u64);
-        }
-        thumb
+        crate::worker::cache_get_unlocked(&self.cache, hash, SIZE, tag)
     }
 
     /// The hash and stamp a file's preview is kept under: a stat and a
@@ -412,6 +428,7 @@ fn sized(picture: &image::RgbImage, orientation: Orientation) -> Thumb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::worker::thumb_tag;
     use greycard_library::thumbs::Thumbs;
 
     fn scratch(name: &str) -> PathBuf {
